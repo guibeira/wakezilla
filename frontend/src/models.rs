@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 
+pub use wakezilla_common::discovery::*;
+
 pub use wakezilla_common::{
     AccessHistory, DiscoveredDevice, Machine, MachineType, NetworkInterface, PortForward,
-    ServiceAccessHistory, ShutdownSetup, ShutdownSetupStatus, UpdateMachinePayload,
+    ServiceAccessHistory, ServiceVisit, ShutdownSetup, ShutdownSetupStatus, UpdateMachinePayload,
 };
 
 pub fn validate_machine_form(machine: &Machine) -> HashMap<String, Vec<String>> {

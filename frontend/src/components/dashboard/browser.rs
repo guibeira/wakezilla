@@ -30,12 +30,16 @@ export function focus_dialog() {
     dialog.scrollTop = 0;
     dialog.querySelector('#modal-title')?.focus({preventScroll:true});
 }
+export function focus_machine_tab() {
+    requestAnimationFrame(() => document.querySelector('.machine-page-tabs [aria-selected="true"]')?.focus());
+}
 "#)]
 extern "C" {
     fn copy_command(value: &str) -> js_sys::Promise;
     pub fn apply_theme(light: bool);
     pub fn initial_theme() -> bool;
     pub fn focus_dialog();
+    pub fn focus_machine_tab();
 }
 pub async fn copy(value: &str) -> Result<(), String> {
     JsFuture::from(copy_command(value))

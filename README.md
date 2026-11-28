@@ -17,15 +17,12 @@ terminal UI, or desktop tray.
 [Quick start](https://wakezilla.dev/docs/getting-started/quick-start/) ·
 [Releases](https://github.com/guibeira/wakezilla/releases)
 
-## See it in action
-
-![Wakezilla lifecycle: request, wake, proxy, response, and idle shutdown](docs/assets/wakezilla-lifecycle.gif)
-
 ## Features
 
 - Wake machines remotely with Wake-on-LAN.
 - Forward TCP services and wake their target machine automatically.
 - Manage machines, ports, activity, and network discovery from the web dashboard.
+- Find TCP, HTTP and HTTPS services, review their names and ports, and add the selection to the dashboard.
 - Use a responsive dashboard with light and dark themes, machine types, and inline editing.
 - Configure the client from generated commands, verify the connection, or resume setup later.
 - Shut down idle machines through authenticated proxy-to-client requests.
@@ -73,6 +70,22 @@ and run the proxy from the repository root with `cargo run --bin wakezilla -- pr
 Trunk listens on `0.0.0.0:8080` and forwards `/api/` to the proxy on port `3000`.
 The frontend uses the browser's origin, so it also works from another machine.
 
+Run the Playwright E2E suite in its pinned browser container:
+
+```bash
+(cd frontend && NO_COLOR=true trunk build --release)
+WAKEZILLA_USE_PREBUILT_FRONTEND=1 cargo build --locked --bin wakezilla
+docker build -t wakezilla-e2e tests/e2e
+docker run --rm --ipc=host --network host --user "$(id -u):$(id -g)" \
+  -e CI=true -v "$PWD:/workspace" wakezilla-e2e
+```
+
+Each test starts a separate backend with temporary data and local HTTP, HTTPS,
+TCP, and authenticated client fixtures. Tests cover onboarding, discovery,
+metadata, editing, activity filters, and desktop/mobile layouts. The HTML report,
+failure screenshots, and traces are saved under `target/playwright-report` and
+`target/playwright-results`.
+
 To serve the frontend inside the Rust binary, first run `trunk build --release`
 from `frontend/`, then build the server with `cargo build --release`. Debug requests
 for `/` redirect to Trunk on port `8080` using the request host, so development also
@@ -82,9 +95,6 @@ checks that must reuse the compiled assets.
 The skipped scanner test sends real requests on the local network. Run it separately
 only when a live scan is intended. Desktop tray checks with `--all-features` require
 the platform's GTK dependencies on Linux.
-
-See [dashboard browser checks](scripts/README.md) for container-based desktop and
-mobile verification with simulated API responses.
 
 Issues and pull requests are welcome. Please include tests for behavior changes
 and keep the standard checks green.

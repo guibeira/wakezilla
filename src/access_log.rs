@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::debug;
@@ -39,9 +40,34 @@ pub fn access_log_path() -> PathBuf {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredVisit {
+    Legacy(i64),
+    Detailed(wakezilla_common::ServiceVisit),
+}
+
+impl StoredVisit {
+    fn timestamp(&self) -> i64 {
+        match self {
+            Self::Legacy(time) => *time,
+            Self::Detailed(visit) => visit.timestamp_ms,
+        }
+    }
+    fn visit(&self) -> wakezilla_common::ServiceVisit {
+        match self {
+            Self::Legacy(time) => wakezilla_common::ServiceVisit {
+                timestamp_ms: *time,
+                client_ip: None,
+            },
+            Self::Detailed(visit) => visit.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessLog {
     #[serde(flatten)]
-    inner: HashMap<String, VecDeque<i64>>,
+    inner: HashMap<String, VecDeque<StoredVisit>>,
     #[serde(skip)]
     max_records: usize,
     #[serde(skip)]
@@ -62,12 +88,27 @@ impl AccessLog {
         }
     }
 
+    #[allow(dead_code)] // Compatibility for timestamp-only producers and legacy callers.
     pub fn record(&mut self, key: &str, ts: i64) {
+        self.append(key, StoredVisit::Legacy(ts));
+    }
+
+    pub fn record_from(&mut self, key: &str, ts: i64, client_ip: IpAddr) {
+        self.append(
+            key,
+            StoredVisit::Detailed(wakezilla_common::ServiceVisit {
+                timestamp_ms: ts,
+                client_ip: Some(client_ip.to_string()),
+            }),
+        );
+    }
+
+    fn append(&mut self, key: &str, visit: StoredVisit) {
         if self.max_records == 0 {
             return;
         }
         let buf = self.inner.entry(key.to_string()).or_default();
-        buf.push_back(ts);
+        buf.push_back(visit);
         while buf.len() > self.max_records {
             buf.pop_front();
         }
@@ -76,7 +117,14 @@ impl AccessLog {
     pub fn get(&self, key: &str) -> Vec<i64> {
         self.inner
             .get(key)
-            .map(|b| b.iter().copied().collect())
+            .map(|b| b.iter().map(StoredVisit::timestamp).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn visits(&self, key: &str) -> Vec<wakezilla_common::ServiceVisit> {
+        self.inner
+            .get(key)
+            .map(|visits| visits.iter().map(StoredVisit::visit).collect())
             .unwrap_or_default()
     }
 
@@ -136,6 +184,23 @@ fn absolute_path(path: impl AsRef<Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_ips_and_legacy_events_survive_persistence_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        std::fs::write(&path, r#"{"service":[1000,2000]}"#).unwrap();
+        let mut log = AccessLog::load_from_path(3, path.clone());
+        log.record_from("service", 3000, "192.0.2.10".parse().unwrap());
+        log.record_from("service", 3000, "2001:db8::1".parse().unwrap());
+        log.save().unwrap();
+        let log = AccessLog::load_from_path(3, path);
+        assert_eq!(log.get("service"), vec![2000, 3000, 3000]);
+        let visits = log.visits("service");
+        assert_eq!(visits[0].client_ip, None);
+        assert_eq!(visits[1].client_ip.as_deref(), Some("192.0.2.10"));
+        assert_eq!(visits[2].client_ip.as_deref(), Some("2001:db8::1"));
+    }
 
     #[test]
     fn record_appends_timestamps() {

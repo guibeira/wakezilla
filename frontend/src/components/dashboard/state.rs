@@ -25,26 +25,70 @@ impl MachineStatus {
 
 #[derive(Clone)]
 pub enum DialogView {
-    Machine {
+    Service {
         machine: Box<Machine>,
-        creating: bool,
+        service: Option<crate::models::PortForward>,
     },
-    Scan,
-}
-#[derive(Clone)]
-pub struct Activity {
-    pub machine: String,
-    pub message: String,
-    pub time: String,
+    Shutdown {
+        machine: Box<Machine>,
+    },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationStage {
+    Welcome,
+    Choose,
+    Identity,
+    Install,
+    Resume,
+    Success,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DashboardRoute {
+    #[default]
+    Services,
+    Machines,
+    Machine {
+        mac: String,
+        tab: String,
+    },
+}
+impl DashboardRoute {
+    pub fn path(&self) -> String {
+        match self {
+            Self::Services => "/".into(),
+            Self::Machines => "/machines".into(),
+            Self::Machine { mac, tab } => format!("/machines/{mac}/{tab}"),
+        }
+    }
+    pub fn from_path(path: &str) -> Self {
+        let parts: Vec<_> = path.trim_matches('/').split('/').collect();
+        match parts.as_slice() {
+            ["machines"] => Self::Machines,
+            ["machines", mac, tail @ ..] => Self::Machine {
+                mac: js_sys::decode_uri_component(mac)
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_else(|| mac.to_string()),
+                tab: tail.first().unwrap_or(&"services").to_string(),
+            },
+            _ => Self::Services,
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub struct DashboardState {
+    pub route: RwSignal<DashboardRoute>,
+    pub registration: RwSignal<Option<RegistrationStage>>,
+    pub draft_machine: RwSignal<Machine>,
+    pub onboarding: RwSignal<Option<wakezilla_common::OnboardingState>>,
+    pub navigate: StoredValue<Option<Callback<String>>>,
     pub machines: RwSignal<Vec<Machine>>,
     pub statuses: RwSignal<HashMap<String, MachineStatus>>,
     pub pending: RwSignal<HashMap<String, bool>>,
     pub dialog: RwSignal<Option<DialogView>>,
-    pub events: RwSignal<Vec<Activity>>,
+    pub discovery: RwSignal<Option<Machine>>,
     pub loading: RwSignal<bool>,
     pub error: RwSignal<Option<String>>,
     pub refresh: RwSignal<u64>,
@@ -56,11 +100,16 @@ pub struct DashboardState {
 impl DashboardState {
     pub fn new() -> Self {
         Self {
+            route: RwSignal::new(DashboardRoute::Services),
+            registration: RwSignal::new(None),
+            draft_machine: RwSignal::new(super::new_machine()),
+            onboarding: RwSignal::new(None),
+            navigate: StoredValue::new(None),
             machines: RwSignal::new(vec![]),
             statuses: RwSignal::new(HashMap::new()),
             pending: RwSignal::new(HashMap::new()),
             dialog: RwSignal::new(None),
-            events: RwSignal::new(vec![]),
+            discovery: RwSignal::new(None),
             loading: RwSignal::new(true),
             error: RwSignal::new(None),
             refresh: RwSignal::new(0),
@@ -80,27 +129,45 @@ impl DashboardState {
         });
     }
     pub fn open(self, machine: Machine, creating: bool) {
-        self.dialog.set(Some(DialogView::Machine {
+        if creating {
+            self.draft_machine.set(machine);
+            self.registration.set(Some(RegistrationStage::Identity));
+        } else {
+            self.go(DashboardRoute::Machine {
+                mac: machine.mac,
+                tab: "services".into(),
+            });
+        }
+    }
+    pub fn go(self, route: DashboardRoute) {
+        self.discovery.set(None);
+        self.registration.set(None);
+        self.dialog.set(None);
+        self.route.set(route.clone());
+        if let Some(navigate) = self.navigate.get_value() {
+            navigate.run(route.path());
+        }
+    }
+    pub fn add_machine(self) {
+        self.draft_machine.set(super::new_machine());
+        self.registration.set(Some(RegistrationStage::Choose));
+    }
+    pub fn edit_service(self, machine: Machine, service: Option<crate::models::PortForward>) {
+        self.dialog.set(Some(DialogView::Service {
             machine: Box::new(machine),
-            creating,
+            service,
         }));
+    }
+    pub fn open_services(self, machine: Machine) {
+        self.go(DashboardRoute::Machine {
+            mac: machine.mac.clone(),
+            tab: "services".into(),
+        });
+        self.discovery.set(Some(machine));
     }
     pub fn status(self, mac: &str) -> MachineStatus {
         self.statuses
             .with(|items| items.get(mac).copied().unwrap_or(MachineStatus::Checking))
-    }
-    pub fn record(self, machine: &Machine, message: &str) {
-        self.events.update(|events| {
-            events.insert(
-                0,
-                Activity {
-                    machine: machine.name.clone(),
-                    message: message.into(),
-                    time: chrono::Local::now().format("%H:%M").to_string(),
-                },
-            );
-            events.truncate(100);
-        });
     }
     pub fn notify(self, message: impl Into<String>, error: bool) {
         self.toast_id.update(|id| *id += 1);
@@ -150,14 +217,6 @@ impl DashboardState {
                 self.notify(error, true);
                 return;
             }
-            self.record(
-                &machine,
-                if wake {
-                    "received a wake command."
-                } else {
-                    "received a shutdown command."
-                },
-            );
             self.notify("Command sent. Waiting for the machine to respond...", false);
             for _ in 0..20 {
                 gloo_timers::future::TimeoutFuture::new(3000).await;

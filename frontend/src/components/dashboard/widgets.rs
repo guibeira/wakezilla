@@ -29,6 +29,33 @@ pub fn parse_type(value: &str) -> MachineType {
 pub fn Icon(name: &'static str) -> impl IntoView {
     view! { <svg class="icon" aria-hidden="true"><use href=format!("#i-{name}")/></svg> }
 }
+
+#[component]
+pub fn ServiceFavicon(
+    src: Option<String>,
+    fallback: &'static str,
+    known: Option<&'static str>,
+) -> impl IntoView {
+    let mut sources = src
+        .into_iter()
+        .chain(known.map(str::to_owned))
+        .collect::<Vec<_>>();
+    sources.dedup();
+    let sources = StoredValue::new(sources);
+    let index = RwSignal::new(0usize);
+    let current = move || sources.with_value(|sources| sources.get(index.get()).cloned());
+    view! {<Show when=move||current().is_some() fallback=move||view!{<Icon name=fallback/>}>
+        <img class="service-favicon" class:built-in=move||current().is_some_and(|url|url.starts_with("/images/services/")) src=move||current().unwrap_or_default() alt="" loading="lazy" width="28" height="28" on:error=move|_|index.update(|index|*index+=1)/>
+    </Show>}
+}
+
+#[component]
+pub fn ServiceDescription(text: Option<String>) -> impl IntoView {
+    let text = text
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| "No description".into());
+    view! {<span class="service-description" title=text.clone()>{text.clone()}</span>}
+}
 #[component]
 pub fn Hardware(kind: MachineType) -> impl IntoView {
     let asset = match kind {

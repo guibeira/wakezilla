@@ -13,6 +13,12 @@ use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
+pub(crate) struct ProxyRuntime {
+    pub config: Arc<Config>,
+    pub access_log: Arc<RwLock<AccessLog>>,
+    pub machines: Option<Arc<RwLock<Vec<Machine>>>>,
+}
+
 fn turn_off_url(remote_ip: &str, turn_off_port: u16) -> String {
     format!("http://{}:{}/machines/turn-off", remote_ip, turn_off_port)
 }
@@ -222,20 +228,64 @@ impl TurnOffLimiter {
         handle
     }
 
+    #[allow(dead_code)] // Retained for library callers; dashboard listeners use live mappings.
     pub async fn proxy_internal(
         &self,
         local_port: u16,
         remote_addr: SocketAddr,
         machine: Machine,
-        mut rx: watch::Receiver<bool>,
+        rx: watch::Receiver<bool>,
         config: Arc<Config>,
         access_log: Arc<RwLock<AccessLog>>,
     ) -> Result<()> {
-        let service_key = crate::access_log::service_key(&machine.mac, local_port);
         let listen_addr = format!("0.0.0.0:{}", local_port);
         let listener = TcpListener::bind(&listen_addr)
             .await
             .with_context(|| format!("Failed to bind TCP listener on {}", listen_addr))?;
+        self.proxy_listener(listener, remote_addr, machine, rx, config, access_log)
+            .await
+    }
+
+    /// Serve a listener already reserved by a configuration transaction.
+    #[allow(dead_code)] // Public compatibility wrapper for callers without live machine storage.
+    pub async fn proxy_listener(
+        &self,
+        listener: TcpListener,
+        remote_addr: SocketAddr,
+        machine: Machine,
+        rx: watch::Receiver<bool>,
+        config: Arc<Config>,
+        access_log: Arc<RwLock<AccessLog>>,
+    ) -> Result<()> {
+        self.run_listener(
+            listener,
+            remote_addr,
+            machine,
+            rx,
+            ProxyRuntime {
+                config,
+                access_log,
+                machines: None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn run_listener(
+        &self,
+        listener: TcpListener,
+        remote_addr: SocketAddr,
+        machine: Machine,
+        mut rx: watch::Receiver<bool>,
+        runtime: ProxyRuntime,
+    ) -> Result<()> {
+        let ProxyRuntime {
+            config,
+            access_log,
+            machines,
+        } = runtime;
+        let local_port = listener.local_addr()?.port();
+        let listen_addr = listener.local_addr()?;
         info!(
             "TCP Forwarder listening on {}, proxying to {}, inactivity period: {}min",
             listen_addr, remote_addr, machine.inactivity_period
@@ -254,6 +304,16 @@ impl TurnOffLimiter {
                 result = listener.accept() => {
                     let (mut inbound, client_addr) = result
                         .context("Failed to accept incoming connection")?;
+                    // Read the current mapping per connection. Edits can reuse the bound
+                    // socket, including when the target port or machine MAC changes.
+                    let current = if let Some(machines) = &machines {
+                        machines.read().await.iter().find_map(|m| {
+                            m.port_forwards.iter().find(|p| p.local_port == local_port)
+                                .map(|p| (m.clone(), SocketAddr::new(m.ip.into(), p.target_port)))
+                        })
+                    } else { Some((machine.clone(), remote_addr)) };
+                    let Some((machine, remote_addr)) = current else { continue; };
+                    let service_key = crate::access_log::service_key(&machine.mac, local_port);
                     info!(
                         "Accepted connection from {} to forward to {}",
                         client_addr, remote_addr
@@ -262,7 +322,7 @@ impl TurnOffLimiter {
                     access_log
                         .write()
                         .await
-                        .record(&service_key, now_millis());
+                        .record_from(&service_key, now_millis(), client_addr.ip());
 
                     let remote_addr_clone = remote_addr;
                     let mac_str_clone = machine.mac.clone();
@@ -376,6 +436,7 @@ impl TurnOffLimiter {
         }
     }
 
+    #[allow(dead_code)] // Public compatibility wrapper, also exercised by integration tests.
     pub async fn proxy(
         local_port: u16,
         remote_addr: SocketAddr,

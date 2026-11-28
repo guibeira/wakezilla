@@ -106,11 +106,21 @@ impl std::fmt::Debug for Machine {
     }
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct PortForward {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub description_source: wakezilla_common::ServiceDescriptionSource,
     pub local_port: u16,
     pub target_port: u16,
+    #[serde(default)]
+    pub protocol: wakezilla_common::ServiceProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_kind: Option<String>,
+    #[serde(default)]
+    pub name_source: wakezilla_common::ServiceNameSource,
 }
 
 pub fn validate_ip(ip: &str) -> Result<(), ValidationError> {
@@ -143,18 +153,26 @@ pub struct AppState {
     pub turn_off_limiter: Arc<forward::TurnOffLimiter>,
     pub monitor_handle: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
     pub access_log: Arc<RwLock<AccessLog>>,
+    pub service_scans: Arc<crate::service_discovery::ServiceScanManager>,
 }
 
 pub fn api_port_forward_to_internal(pf: &wakezilla_common::PortForward) -> PortForward {
     PortForward {
         name: pf.name.clone().unwrap_or_default(),
+        description: pf.description.clone(),
+        description_source: pf.description_source,
         local_port: pf.local_port,
         target_port: pf.target_port,
+        protocol: pf.protocol,
+        service_kind: pf.service_kind.clone(),
+        name_source: pf.name_source,
     }
 }
 
 pub fn internal_port_forward_to_api(pf: &PortForward) -> wakezilla_common::PortForward {
     wakezilla_common::PortForward {
+        description: pf.description.clone(),
+        description_source: pf.description_source,
         name: if pf.name.trim().is_empty() {
             None
         } else {
@@ -162,6 +180,9 @@ pub fn internal_port_forward_to_api(pf: &PortForward) -> wakezilla_common::PortF
         },
         local_port: pf.local_port,
         target_port: pf.target_port,
+        protocol: pf.protocol,
+        service_kind: pf.service_kind.clone(),
+        name_source: pf.name_source,
     }
 }
 
@@ -181,6 +202,28 @@ pub fn machine_to_api_machine(machine: &Machine) -> wakezilla_common::Machine {
             .map(internal_port_forward_to_api)
             .collect(),
     }
+}
+
+/// Detected metadata can change after a scan. Explicit user edits take priority.
+pub fn machine_with_service_metadata(
+    machine: &Machine,
+    config: &Config,
+) -> wakezilla_common::Machine {
+    let mut result = machine_to_api_machine(machine);
+    let directory = crate::service_discovery::icons::directory(config);
+    for service in &mut result.port_forwards {
+        if service.description_source == wakezilla_common::ServiceDescriptionSource::Detected {
+            if let Some(metadata) = crate::service_discovery::icons::read_metadata(
+                &directory,
+                &result.ip,
+                service.protocol,
+                service.target_port,
+            ) {
+                service.description = metadata.description;
+            }
+        }
+    }
+    result
 }
 
 pub fn api_machine_to_internal(api: &wakezilla_common::Machine) -> Result<Machine> {
@@ -257,8 +300,63 @@ fn save_machines_to_path(machines: &[Machine], path: PathBuf) -> Result<()> {
             .with_context(|| format!("Failed to create storage directory {}", parent.display()))?;
     }
     info!("Saving machines database to {}", path.display());
-    config::write_secret_file(&path, data.as_bytes())
-        .with_context(|| format!("Failed to write machines database to {}", path.display()))
+    if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        anyhow::bail!("Refusing to replace a symlink at {}", path.display());
+    }
+    let parent = path
+        .parent()
+        .context("machines database requires a parent directory")?;
+    let temporary = tempfile::NamedTempFile::new_in(parent)?;
+    config::write_secret_file(temporary.path(), data.as_bytes())
+        .with_context(|| format!("Failed to write machines database to {}", path.display()))?;
+    temporary
+        .persist(&path)
+        .with_context(|| format!("Failed to replace machines database at {}", path.display()))?;
+    Ok(())
+}
+
+/// Start a new forwarder with its listening socket already bound.
+pub(crate) fn reserve_proxy_listener(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    // Match Tokio's listener policy: Unix can reuse completed connections,
+    // while Windows keeps exclusive address ownership.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port))?;
+    socket.listen(1024)
+}
+
+pub(crate) fn start_reserved_proxy(
+    machine: Machine,
+    forward: PortForward,
+    listener: tokio::net::TcpListener,
+    state: &AppState,
+) -> watch::Sender<bool> {
+    let (sender, receiver) = watch::channel(true);
+    let address = SocketAddr::new(machine.ip.into(), forward.target_port);
+    let limiter = state.turn_off_limiter.clone();
+    let config = state.config.clone();
+    let access_log = state.access_log.clone();
+    let machines = state.machines.clone();
+    tokio::spawn(async move {
+        if let Err(error) = limiter
+            .run_listener(
+                listener,
+                address,
+                machine,
+                receiver,
+                forward::ProxyRuntime {
+                    config,
+                    access_log,
+                    machines: Some(machines),
+                },
+            )
+            .await
+        {
+            error!("Reserved forwarder failed: {error}");
+        }
+    });
+    sender
 }
 
 pub fn start_proxy_if_configured(machine: &Machine, state: &AppState) {
@@ -285,6 +383,7 @@ pub fn start_proxy_if_configured(machine: &Machine, state: &AppState) {
         let proxies_clone = state.proxies.clone();
         let limiter_clone = state.turn_off_limiter.clone();
         let access_log_clone = state.access_log.clone();
+        let machines_clone = state.machines.clone();
         tokio::spawn(async move {
             let mut proxies = proxies_clone.write().await;
             proxies.insert(proxy_key.clone(), tx);
@@ -292,17 +391,25 @@ pub fn start_proxy_if_configured(machine: &Machine, state: &AppState) {
             // We can't hold the lock across the await, so we need to drop it here
             drop(proxies);
 
-            if let Err(e) = forward::TurnOffLimiter::proxy(
-                local_port,
-                remote_addr,
-                machine_clone,
-                rx,
-                limiter_clone,
-                config_clone,
-                access_log_clone,
-            )
-            .await
-            {
+            let result = async {
+                let listener =
+                    tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, local_port)).await?;
+                limiter_clone
+                    .run_listener(
+                        listener,
+                        remote_addr,
+                        machine_clone,
+                        rx,
+                        forward::ProxyRuntime {
+                            config: config_clone,
+                            access_log: access_log_clone,
+                            machines: Some(machines_clone),
+                        },
+                    )
+                    .await
+            }
+            .await;
+            if let Err(e) = result {
                 error!(
                     "Forwarder for {} -> {} failed: {}",
                     local_port, remote_addr, e

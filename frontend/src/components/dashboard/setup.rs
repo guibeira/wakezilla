@@ -19,7 +19,13 @@ fn pending(status: ShutdownSetupStatus) -> bool {
 }
 
 #[component]
-pub fn SetupPanel(state: DashboardState, machine: Machine, on_back: Callback<()>) -> impl IntoView {
+pub fn SetupPanel(
+    state: DashboardState,
+    machine: Machine,
+    on_back: Callback<()>,
+    #[prop(optional)] on_verified: Option<Callback<()>>,
+    #[prop(optional)] on_later: Option<Callback<()>>,
+) -> impl IntoView {
     let machine = StoredValue::new(machine);
     let setup = RwSignal::<Option<ShutdownSetup>>::new(None);
     let error = RwSignal::<Option<String>>::new(None);
@@ -27,6 +33,19 @@ pub fn SetupPanel(state: DashboardState, machine: Machine, on_back: Callback<()>
     let loading = RwSignal::new(true);
     let windows = RwSignal::new(false);
     let confirm_rotation = RwSignal::new(false);
+    let reported = RwSignal::new(false);
+    Effect::new(move |_| {
+        if setup
+            .get()
+            .is_some_and(|s| s.status == ShutdownSetupStatus::Verified)
+            && !reported.get_untracked()
+        {
+            reported.set(true);
+            if let Some(callback) = on_verified {
+                callback.run(());
+            }
+        }
+    });
     let verified = move || {
         setup
             .get()
@@ -56,9 +75,6 @@ pub fn SetupPanel(state: DashboardState, machine: Machine, on_back: Callback<()>
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             match api::verify_shutdown_setup(&machine.get_value().mac).await {
                 Ok(value) => {
-                    if value.status == ShutdownSetupStatus::Verified {
-                        state.record(&machine.get_value(), "completed client setup.");
-                    }
                     setup.set(Some(value));
                     error.set(None);
                 }
@@ -121,8 +137,8 @@ pub fn SetupPanel(state: DashboardState, machine: Machine, on_back: Callback<()>
             <div class="setup-platforms" role="group" aria-label="Machine operating system"><button class=move || if windows.get() { "" } else { "selected" } aria-pressed=move || (!windows.get()).to_string() on:click=move |_| windows.set(false)><Icon name="terminal"/>"Linux / macOS"</button><button class=move || if windows.get() { "selected" } else { "" } aria-pressed=move || windows.get().to_string() on:click=move |_| windows.set(true)><Icon name="grid"/>"Windows"</button></div>
             <p class="setup-instructions">"On "<strong>{machine.get_value().name}</strong>{move || if windows.get() { ", open PowerShell as an administrator and run the commands below in order." } else { ", open a terminal and run the commands below in order." }}</p>
             <div class="setup-commands"><CommandStep title="1. Install Wakezilla" command=install/><CommandStep title="2. Set up the client" command=configure/></div>
-            <div class="setup-connection" class:checking=move || checking.get() role="status" aria-live="polite"><span class="event-symbol"><Icon name="network"/></span><div><strong>{move || if checking.get() { "Checking connection..." } else { "Waiting for setup" }}</strong><p>{move || match setup.get().map(|setup| setup.status) { Some(ShutdownSetupStatus::KeyMismatch) => "The client key does not match. Run the setup command again.", Some(ShutdownSetupStatus::Unreachable) => "The client has not responded yet. Verification will continue automatically.", _ => "After you run the commands, the connection will be checked automatically." }}</p></div></div>
-            <div class="modal-actions setup-actions"><button class="button" on:click=move |_| state.dialog.set(None)>"Set up later"</button><button class="button button-primary" disabled=move || checking.get() on:click=move |_| verify.run(())><Icon name="check"/>{move || if checking.get() { "Checking..." } else { "Check connection" }}</button></div>
+            <div class="setup-connection" class:checking=move || checking.get() role="status" aria-live="polite"><span class="event-symbol"><Icon name="network"/></span><div><strong>{move || if checking.get() { "Checking connection..." } else { match setup.get().map(|s|s.status){Some(ShutdownSetupStatus::KeyMismatch)=>"Client responded. Review setup.",Some(ShutdownSetupStatus::Unreachable)=>"Client unreachable.",_=>"Waiting for setup"} }}</strong><p>{move || match setup.get().map(|setup| setup.status) { Some(ShutdownSetupStatus::KeyMismatch) => "The client key does not match. Run the setup command again.", Some(ShutdownSetupStatus::Unreachable) => "The client has not responded yet. Verification will continue automatically.", _ => "After you run the commands, the connection will be checked automatically." }}</p></div></div>
+            <div class="modal-actions setup-actions"><button class="button" on:click=move |_| {if let Some(callback)=on_later{callback.run(());}else{state.dialog.set(None);}}>"Continue later"</button><button class="button button-primary" disabled=move || checking.get() on:click=move |_| verify.run(())><Icon name="check"/>{move || if checking.get() { "Checking..." } else { "Check connection" }}</button></div>
         </Show>
         <Show when=verified><div class="setup-success"><span class="setup-success-icon"><Icon name="check"/></span><h3>"Client configured"</h3><p>"The client is configured to authenticate dashboard commands."</p></div></Show>
         <Show when=move || setup.get().is_some_and(|setup| setup.status == ShutdownSetupStatus::Legacy)><p class="setup-instructions">"This client uses a legacy setup. Generate a key to enable command authentication."</p></Show>
@@ -130,7 +146,7 @@ pub fn SetupPanel(state: DashboardState, machine: Machine, on_back: Callback<()>
         <Show when=move || setup.get().is_some_and(|setup| matches!(setup.status, ShutdownSetupStatus::Verified | ShutdownSetupStatus::Legacy))>
             <Show when=move || !confirm_rotation.get() fallback=move || view! { <div class="rotation-confirm"><p>"Generate a new key? The current client cannot authenticate until you run the new command."</p><div class="modal-actions"><button class="button" disabled=move || checking.get() on:click=move |_| confirm_rotation.set(false)>"Cancel"</button><button class="button button-primary" disabled=move || checking.get() on:click=rotate>"Generate new key"</button></div></div> }><button class="button" on:click=move |_| confirm_rotation.set(true)>"Set up client again"</button></Show>
         </Show>
-        <Show when=move || !needs_setup()><div class="modal-actions setup-actions"><button class="button" on:click=move |_| on_back.run(())>"View machine"</button><button class="button button-primary" on:click=move |_| state.dialog.set(None)>"Done"</button></div></Show>
+        <Show when=move || !needs_setup()><div class="modal-actions setup-actions"><button class="button" on:click=move |_| on_back.run(())>"View machine"</button><button class="button button-primary" on:click=move |_| {if let Some(callback)=on_later{callback.run(());}else{state.dialog.set(None);}}>"Done"</button></div></Show>
     }
 }
 

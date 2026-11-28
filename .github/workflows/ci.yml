@@ -394,6 +394,52 @@ jobs:
           RUSTUP_TOOLCHAIN: nightly
         run: cd frontend && trunk build --release
 
+      - name: Upload frontend for E2E tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-frontend
+          path: target/frontend-dist
+          retention-days: 1
+
+  e2e:
+    name: Playwright E2E
+    runs-on: ubuntu-latest
+    needs: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: dashboard-frontend
+          path: target/frontend-dist
+
+      - name: Build backend
+        env:
+          WAKEZILLA_USE_PREBUILT_FRONTEND: "1"
+        run: cargo build --locked --bin wakezilla
+
+      - name: Run Playwright tests
+        run: |
+          docker build -t wakezilla-e2e tests/e2e
+          docker run --rm --ipc=host --network host --user "$(id -u):$(id -g)" \
+            -e CI=true -v "$PWD:/workspace" wakezilla-e2e
+
+      - name: Upload Playwright report and failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            target/playwright-report
+            target/playwright-results
+          if-no-files-found: ignore
+          retention-days: 7
+
   coverage:
     name: coverage
     runs-on: ubuntu-latest

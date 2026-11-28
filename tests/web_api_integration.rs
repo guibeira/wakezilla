@@ -27,6 +27,7 @@ fn setup_state(temp_dir: &TempDir) -> AppState {
     AppState {
         machines,
         proxies,
+        service_scans: Default::default(),
         config: Arc::new(config),
         turn_off_limiter: Arc::new(TurnOffLimiter::new()),
         monitor_handle: Arc::new(std::sync::Mutex::new(None)),
@@ -60,6 +61,8 @@ async fn access_history_returns_service_entries() {
         name: "konga".to_string(),
         local_port: 1234,
         target_port: 80,
+
+        ..Default::default()
     }];
     state.machines.write().await.push(machine.clone());
 
@@ -67,7 +70,7 @@ async fn access_history_returns_service_entries() {
         let key = wakezilla::access_log::service_key(&machine.mac, 1234);
         let mut log = state.access_log.write().await;
         log.record(&key, 1000);
-        log.record(&key, 2000);
+        log.record_from(&key, 2000, "192.0.2.10".parse().unwrap());
     }
 
     let app = build_router(state.clone()).merge(api_routes(state.clone()));
@@ -96,6 +99,11 @@ async fn access_history_returns_service_entries() {
     assert_eq!(parsed.services[0].name.as_deref(), Some("konga"));
     assert_eq!(parsed.services[0].local_port, 1234);
     assert_eq!(parsed.services[0].timestamps, vec![1000, 2000]);
+    assert_eq!(parsed.services[0].visits[0].client_ip, None);
+    assert_eq!(
+        parsed.services[0].visits[1].client_ip.as_deref(),
+        Some("192.0.2.10")
+    );
 }
 
 #[tokio::test]
