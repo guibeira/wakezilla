@@ -567,7 +567,14 @@ pub fn ServiceEditor(
             .await;
             match result {
                 Ok(updated) => {
-                    state.saved(&mac, updated, false);
+                    let removed_port = expected
+                        .map(|previous| previous.local_port)
+                        .filter(|port| *port != local_port);
+                    let saved = updated
+                        .port_forwards
+                        .into_iter()
+                        .find(|saved| saved.local_port == local_port);
+                    state.save_service_changes(&mac, removed_port, saved);
                     if saving.try_get_untracked().is_some() {
                         state.dialog.set(None);
                     }
@@ -596,8 +603,8 @@ pub fn ServiceEditor(
         let mac = machine.get_value().mac;
         state.spawn(async move {
             match api::delete_service(&mac, &service).await {
-                Ok(updated) => {
-                    state.saved(&mac, updated, false);
+                Ok(_) => {
+                    state.save_service_changes(&mac, Some(service.local_port), None);
                     if saving.try_get_untracked().is_some() {
                         state.dialog.set(None);
                     }

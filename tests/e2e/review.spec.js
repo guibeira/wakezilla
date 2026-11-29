@@ -211,6 +211,7 @@ test('keeps a terminal scan and imported services after delayed cancel and refre
   const cancelResponse = page.waitForResponse(response => response.url().endsWith('/cancel'));
   cancelRelease.resolve(); await cancelResponse;
   await expect(page.getByRole('button', { name: 'Add 1 service', exact: true })).toBeEnabled();
+  await page.locator('.result-port input').fill('32101');
   await page.getByRole('button', { name: 'Add 1 service', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Grafana', exact: true })).toBeVisible();
   const refreshResponse = page.waitForResponse(response => decodeURIComponent(new URL(response.url()).pathname) === `/api/machines/${MAC}`);
@@ -345,4 +346,131 @@ test('keeps a newer machine setup when an older completion returns', async ({ pa
   await expect(page.locator('.toast')).toHaveText('Client setup completed for Review NAS.');
   await expect(page.locator('.dashboard-v2')).toHaveAttribute('data-pending-machine', newerMac);
   expect(state.progress.pending_machine.mac).toBe(newerMac);
+});
+
+
+test('uses the focused section and requires a configured client before shutdown', async ({ page, app }) => {
+  const state = await mockDashboard(page, { setup: 'pending' });
+
+  await page.goto(app.base);
+  await nav(page, 'All machines');
+  await page.locator('.all-machines').getByRole('button', { name: 'Add machine', exact: true }).click();
+  await expect(page.locator('.onboarding')).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole('heading', { name: 'All services', exact: true })).toBeVisible();
+  await expect(page.locator('.onboarding')).toHaveCount(0);
+
+  await nav(page, 'All machines');
+  await page.getByRole('button', { name: 'Open Review NAS', exact: true }).click();
+  const activity = page.getByRole('link', { name: 'Activity', exact: true });
+  const settings = page.getByRole('link', { name: 'Settings', exact: true });
+  const services = page.getByRole('link', { name: 'Services', exact: true });
+  await activity.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(settings).toHaveAttribute('aria-current', 'page');
+  await expect(settings).toBeFocused();
+
+  await page.keyboard.press('Home');
+  await expect(services).toBeFocused();
+  await page.getByRole('button', { name: 'Set up client', exact: true }).click();
+  await expect(settings).toHaveAttribute('aria-current', 'page');
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  expect(state.calls.some(call => call.path.endsWith('/remote-turn-off'))).toBe(false);
+});
+
+test('preserves concurrent service edits and applies completion for the same pending machine', async ({ page, app }) => {
+  const completionPending = deferred();
+  const releaseCompletion = deferred();
+  const firstSavePending = deferred();
+  const releaseFirstSave = deferred();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+
+  const state = await mockDashboard(page, {
+    progress: { disposition: 'skipped', pending_machine: machine(), pending_registered: true },
+    async handle({ path, method, body, send }) {
+      if (path === '/api/onboarding' && body?.action === 'complete') {
+        const completed = { disposition: 'completed', pending_machine: null, pending_registered: false };
+        state.progress = completed;
+        completionPending.resolve();
+        await releaseCompletion.promise;
+        await send(completed);
+        return true;
+      }
+      if (path === `/api/machines/${MAC}/services` && method === 'POST' && body.local_port === 32101) {
+        state.machines[0].port_forwards.push(body);
+        const saved = structuredClone(state.machines[0]);
+        firstSavePending.resolve();
+        await releaseFirstSave.promise;
+        await send(saved, 201);
+        return true;
+      }
+    },
+  });
+
+  await page.goto(`${app.base}/machines/${MAC}/settings`);
+  await page.locator('.client-setup-summary').getByRole('button', { name: 'Set up client', exact: true }).click();
+  await completionPending.promise;
+
+  await page.getByRole('link', { name: 'Services', exact: true }).click();
+  await page.getByRole('button', { name: 'Add service', exact: true }).click();
+  await page.locator('#service-name').fill('First saved service');
+  await page.locator('#service-local-port').fill('32101');
+  await page.locator('#service-target-port').fill('80');
+  await page.getByRole('button', { name: 'Save service', exact: true }).click();
+  await firstSavePending.promise;
+  await page.keyboard.press('Escape');
+
+  await addService(page, 'Second saved service', 32102);
+  const secondService = page.getByRole('heading', { name: 'Second saved service', exact: true });
+  await expect(secondService).toBeVisible();
+  releaseFirstSave.resolve();
+  await expect(page.getByRole('heading', { name: 'First saved service', exact: true })).toBeVisible();
+  await expect(secondService).toBeVisible();
+
+  releaseCompletion.resolve();
+  await expect(page.locator('.dashboard-v2')).toHaveAttribute('data-pending-machine', '');
+  await expect(page.locator('.onboarding')).toHaveCount(0);
+  await expect(secondService).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('keeps setup completed when an earlier Resume response arrives late', async ({ page, app }) => {
+  const resumePending = deferred();
+  const releaseResume = deferred();
+  const state = await mockDashboard(page, {
+    progress: { disposition: 'skipped', pending_machine: machine(), pending_registered: true },
+    async handle({ path, body, send }) {
+      if (path === '/api/onboarding' && body?.action === 'resume') {
+        const progress = structuredClone(state.progress);
+        resumePending.resolve();
+        await releaseResume.promise;
+        await send(progress);
+        return true;
+      }
+    },
+  });
+
+  await page.goto(`${app.base}/machines/${MAC}/settings`);
+  await page.getByRole('link', { name: 'Services', exact: true }).click();
+  await page.getByRole('button', { name: 'Continue setup', exact: true }).click();
+  await page.getByRole('button', { name: 'Review machine details', exact: true }).click();
+  await page.getByRole('button', { name: 'Save and install client', exact: true }).click();
+  await resumePending.promise;
+
+  await page.goBack();
+  await page.locator('.client-setup-summary').getByRole('button', { name: 'Set up client', exact: true }).click();
+  const dashboard = page.locator('.dashboard-v2');
+  await expect(dashboard).toHaveAttribute('data-pending-machine', '');
+
+  const resumeReply = page.waitForResponse(response =>
+    response.request().method() === 'PUT'
+    && response.url().endsWith('/api/onboarding')
+    && response.request().postDataJSON().action === 'resume'
+  );
+  releaseResume.resolve();
+  await (await resumeReply).finished();
+  await expect(page.getByRole('button', { name: 'Done', exact: true })).toBeEnabled();
+  await expect(dashboard).toHaveAttribute('data-pending-machine', '');
+  await expect(page.locator('.onboarding')).toHaveCount(0);
 });

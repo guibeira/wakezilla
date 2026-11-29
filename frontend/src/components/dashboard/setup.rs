@@ -76,6 +76,9 @@ pub fn SetupPanel(
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             match api::verify_shutdown_setup(&machine.get_value().mac).await {
                 Ok(value) => {
+                    if value.status == ShutdownSetupStatus::Verified {
+                        state.shutdown_setup_epoch.update(|epoch| *epoch += 1);
+                    }
                     setup.set(Some(value));
                     error.set(None);
                 }
@@ -99,6 +102,7 @@ pub fn SetupPanel(
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             match api::rotate_shutdown_key(&machine.get_value().mac).await {
                 Ok(value) => {
+                    state.shutdown_setup_epoch.update(|epoch| *epoch += 1);
                     setup.set(Some(value));
                     confirm_rotation.set(false);
                     error.set(None);

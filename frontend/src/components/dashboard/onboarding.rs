@@ -28,7 +28,9 @@ pub fn Registration(state: DashboardState) -> impl IntoView {
             match api::change_onboarding(&OnboardingAction::Skip).await {
                 Ok(progress) => {
                     state.set_onboarding(progress);
-                    state.registration.set(None);
+                    if busy.try_get_untracked().is_some() {
+                        state.registration.set(None);
+                    }
                 }
                 Err(message) => {
                     if error.try_get_untracked().is_some() {
@@ -58,12 +60,14 @@ pub fn Registration(state: DashboardState) -> impl IntoView {
             .await
             {
                 Ok(progress) => {
-                    completed.set(true);
-                    state.draft_machine.set(submitted_machine);
                     if state.onboarding_epoch.get_untracked() == epoch {
                         state.set_onboarding(progress);
                     }
-                    state.registration.set(Some(RegistrationStage::Success));
+                    if completed.try_get_untracked().is_some() {
+                        completed.set(true);
+                        state.draft_machine.set(submitted_machine);
+                        state.registration.set(Some(RegistrationStage::Success));
+                    }
                 }
                 Err(message) => {
                     if error.try_get_untracked().is_some() {
@@ -168,68 +172,81 @@ fn MachineIdentity(state: DashboardState) -> impl IntoView {
                     .find(|m| Some(&m.mac) == previous_mac.as_ref())
                     .cloned()
             });
-            let result = if let Some(current) = existing {
-                let payload = UpdateMachinePayload {
-                    machine_type: Some(machine.machine_type),
-                    mac: machine.mac.clone(),
-                    ip: machine.ip.clone(),
-                    name: machine.name.clone(),
-                    description: machine.description.clone(),
-                    turn_off_port: machine.turn_off_port,
-                    can_be_turned_off: machine.can_be_turned_off,
-                    inactivity_period: Some(current.inactivity_period),
-                    port_forwards: None,
-                };
-                match api::update_machine(&current.mac, &payload).await {
-                    Ok(()) => {
-                        machine.port_forwards = state
-                            .machines
-                            .with_untracked(|machines| {
-                                machines
-                                    .iter()
-                                    .find(|m| m.mac == current.mac)
-                                    .map(|m| m.port_forwards.clone())
-                            })
-                            .unwrap_or(current.port_forwards);
-                        state.saved(&current.mac, machine.clone(), false);
-                        if original_mac.try_get_value().is_some() {
-                            original_mac.set_value(Some(machine.mac.clone()));
-                        }
-                        state.draft_machine.set(machine.clone());
-                        match api::change_onboarding(&OnboardingAction::Resume {
-                            mac: machine.mac.clone(),
+            let result = async {
+                if let Some(current) = existing {
+                    let payload = UpdateMachinePayload {
+                        machine_type: Some(machine.machine_type),
+                        mac: machine.mac.clone(),
+                        ip: machine.ip.clone(),
+                        name: machine.name.clone(),
+                        description: machine.description.clone(),
+                        turn_off_port: machine.turn_off_port,
+                        can_be_turned_off: machine.can_be_turned_off,
+                        inactivity_period: Some(current.inactivity_period),
+                        port_forwards: None,
+                    };
+                    api::update_machine(&current.mac, &payload).await?;
+                    machine.port_forwards = state
+                        .machines
+                        .with_untracked(|machines| {
+                            machines
+                                .iter()
+                                .find(|m| m.mac == current.mac)
+                                .map(|m| m.port_forwards.clone())
                         })
-                        .await
-                        {
-                            Ok(onboarding) => Ok(wakezilla_common::RegisteredMachine {
-                                onboarding,
-                                machine,
-                            }),
-                            Err(e) => Err(e),
-                        }
+                        .unwrap_or(current.port_forwards);
+                    state.saved(&current.mac, machine.clone(), false);
+                    if original_mac.try_get_value().is_none() {
+                        return Ok(None);
                     }
-                    Err(e) => Err(e),
-                }
-            } else {
-                api::register_client(&machine).await
-            };
-            match result {
-                Ok(saved) => {
-                    let previous_mac = previous_mac.unwrap_or_else(|| saved.machine.mac.clone());
-                    let cache_mac = state.machines.with_untracked(|machines| {
+                    original_mac.set_value(Some(machine.mac.clone()));
+                    state.draft_machine.set(machine.clone());
+
+                    let epoch = state.onboarding_epoch.get_untracked();
+                    let mut progress = api::change_onboarding(&OnboardingAction::Resume {
+                        mac: machine.mac.clone(),
+                    })
+                    .await?;
+                    if state.onboarding_epoch.get_untracked() != epoch {
+                        return Ok(None);
+                    }
+                    if let Some(pending) = &mut progress.pending_machine
+                        && let Some(services) = state.machines.with_untracked(|machines| {
+                            machines
+                                .iter()
+                                .find(|current| {
+                                    current.mac == pending.mac
+                                        && current.port_forwards != machine.port_forwards
+                                })
+                                .map(|current| current.port_forwards.clone())
+                        })
+                    {
+                        pending.port_forwards = services;
+                    }
+                    state.set_onboarding(progress);
+                    Ok(Some(machine))
+                } else {
+                    let saved = api::register_client(&machine).await?;
+                    let exists = state.machines.with_untracked(|machines| {
                         machines
                             .iter()
-                            .find(|m| m.mac == saved.machine.mac || m.mac == previous_mac)
-                            .map(|m| m.mac.clone())
+                            .any(|machine| machine.mac == saved.machine.mac)
                     });
-                    state.saved(
-                        cache_mac.as_deref().unwrap_or(&saved.machine.mac),
-                        saved.machine.clone(),
-                        cache_mac.is_none(),
-                    );
-                    state.draft_machine.set(saved.machine);
+                    state.saved(&saved.machine.mac, saved.machine.clone(), !exists);
                     state.set_onboarding(saved.onboarding);
+                    Ok(Some(saved.machine))
+                }
+            }
+            .await;
+            match result {
+                Ok(Some(machine)) if busy.try_get_untracked().is_some() => {
+                    state.draft_machine.set(machine);
                     state.registration.set(Some(RegistrationStage::Install));
+                }
+                Ok(_) => {
+                    if busy.try_get_untracked().is_some() {
+                        busy.set(false);
+                    }
                 }
                 Err(message) => {
                     if busy.try_get_untracked().is_some() {

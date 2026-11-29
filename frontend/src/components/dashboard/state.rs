@@ -1,6 +1,6 @@
 use crate::{
     api,
-    models::{Machine, ShutdownSetupStatus},
+    models::{Machine, PortForward, ShutdownSetupStatus},
 };
 use leptos::prelude::*;
 use std::{collections::HashMap, future::Future};
@@ -84,6 +84,7 @@ pub struct DashboardState {
     pub draft_machine: RwSignal<Machine>,
     pub onboarding: RwSignal<Option<wakezilla_common::OnboardingState>>,
     pub onboarding_epoch: RwSignal<u64>,
+    pub shutdown_setup_epoch: RwSignal<u64>,
     pub navigate: StoredValue<Option<Callback<String>>>,
     pub machines: RwSignal<Vec<Machine>>,
     pub statuses: RwSignal<HashMap<String, MachineStatus>>,
@@ -106,6 +107,7 @@ impl DashboardState {
             draft_machine: RwSignal::new(super::new_machine()),
             onboarding: RwSignal::new(None),
             onboarding_epoch: RwSignal::new(0),
+            shutdown_setup_epoch: RwSignal::new(0),
             navigate: StoredValue::new(None),
             machines: RwSignal::new(vec![]),
             statuses: RwSignal::new(HashMap::new()),
@@ -198,9 +200,10 @@ impl DashboardState {
                     .is_some_and(|pending| pending.mac == original_mac)
             })
             .map(|mut progress| {
+                let pending_changed = original_mac != machine.mac || !progress.pending_registered;
                 progress.pending_machine = Some(machine.clone());
                 progress.pending_registered = true;
-                progress
+                (progress, pending_changed)
             });
         let mut applied = false;
         self.machines.update(|machines| {
@@ -216,11 +219,47 @@ impl DashboardState {
             }
         });
         if applied
-            && let Some(progress) = pending
+            && let Some((progress, pending_changed)) = pending
             && self.onboarding.get_untracked().as_ref() != Some(&progress)
         {
-            self.set_onboarding(progress);
+            if pending_changed {
+                self.set_onboarding(progress);
+            } else {
+                // Refreshing a machine's details does not start a new setup.
+                self.onboarding.set(Some(progress));
+            }
         }
+    }
+    pub fn save_service_changes(
+        self,
+        mac: &str,
+        removed_port: Option<u16>,
+        services: impl IntoIterator<Item = PortForward>,
+    ) {
+        let Some(mut machine) = self
+            .machines
+            .with_untracked(|machines| machines.iter().find(|machine| machine.mac == mac).cloned())
+        else {
+            return;
+        };
+        if let Some(port) = removed_port {
+            machine
+                .port_forwards
+                .retain(|service| service.local_port != port);
+        }
+        // A response can contain older values for the services it did not change.
+        for service in services {
+            if let Some(current) = machine
+                .port_forwards
+                .iter_mut()
+                .find(|current| current.local_port == service.local_port)
+            {
+                *current = service;
+            } else {
+                machine.port_forwards.push(service);
+            }
+        }
+        self.saved(mac, machine, false);
     }
     pub fn power(self, machine: Machine, wake: bool) {
         if self

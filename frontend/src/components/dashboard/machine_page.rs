@@ -2,10 +2,10 @@ use super::{
     catalog::{MachineGlyph, ServiceCatalog},
     history::HistoryPanel,
     machine::MachineDialog,
-    state::{DashboardRoute, DashboardState, DialogView, MachineStatus},
+    state::{DashboardRoute, DashboardState, DialogView, MachineStatus, client_ready},
     widgets::{Icon, MACHINE_TYPES},
 };
-use crate::models::Machine;
+use crate::{api, models::Machine};
 use leptos::prelude::*;
 
 #[component]
@@ -78,12 +78,48 @@ fn MachineDashboard(
             .pending
             .with(|pending| pending.contains_key(&mac.get_value()))
     };
+    let shutdown_target = Memo::new(move |_| {
+        current.with(|machine| {
+            machine
+                .as_ref()
+                .filter(|machine| machine.can_be_turned_off)
+                .map(|machine| {
+                    (
+                        machine.mac.clone(),
+                        machine.ip.clone(),
+                        machine.turn_off_port,
+                    )
+                })
+        })
+    });
+    let shutdown_setup = LocalResource::new(move || {
+        let target = shutdown_target.get();
+        let revision = state.shutdown_setup_epoch.get();
+        async move {
+            let ready = match &target {
+                Some((mac, _, _)) => api::get_shutdown_setup(mac)
+                    .await
+                    .is_ok_and(|setup| client_ready(setup.status)),
+                None => false,
+            };
+            (target, revision, ready)
+        }
+    });
+    let can_shutdown = move || {
+        let target = shutdown_target.get();
+        let revision = state.shutdown_setup_epoch.get();
+        shutdown_setup
+            .map(|(loaded_target, loaded_revision, ready)| {
+                *ready && *loaded_target == target && *loaded_revision == revision
+            })
+            .unwrap_or(false)
+    };
     let power_label = move || {
         if power_pending() {
             "Please wait..."
         } else if state.status(&mac.get_value()) != MachineStatus::Online {
             "Wake machine"
-        } else if current.with(|machine| machine.as_ref().is_some_and(|m| m.can_be_turned_off)) {
+        } else if can_shutdown() {
             "Shut down"
         } else {
             "Set up client"
@@ -95,7 +131,7 @@ fn MachineDashboard(
         };
         if state.status(&machine.mac) != MachineStatus::Online {
             state.power(machine, true);
-        } else if machine.can_be_turned_off {
+        } else if can_shutdown() {
             state.dialog.set(Some(DialogView::Shutdown {
                 machine: Box::new(machine),
             }));
@@ -109,11 +145,7 @@ fn MachineDashboard(
         ("activity", "Activity", "activity"),
         ("settings", "Settings", "sliders"),
     ];
-    let on_tab_key = move |event: web_sys::KeyboardEvent| {
-        let position = TABS
-            .iter()
-            .position(|(value, _, _)| tab.with_value(|active| *value == active))
-            .unwrap_or(0);
+    let on_tab_key = move |position: usize, event: web_sys::KeyboardEvent| {
         let next = match event.key().as_str() {
             "ArrowRight" => (position + 1) % TABS.len(),
             "ArrowLeft" => (position + TABS.len() - 1) % TABS.len(),
@@ -127,7 +159,8 @@ fn MachineDashboard(
     };
     let tabs = TABS
         .into_iter()
-        .map(|(value, label, icon)| {
+        .enumerate()
+        .map(|(position, (value, label, icon))| {
             let active = tab.with_value(|tab| tab == value);
             let href = route(value).path();
             let open_tab = move |event: web_sys::MouseEvent| {
@@ -148,6 +181,7 @@ fn MachineDashboard(
                     class:active=active
                     aria-current=active.then_some("page")
                     on:click=open_tab
+                    on:keydown=move |event| on_tab_key(position, event)
                 >
                     <Icon name=icon />
                     {label}
@@ -211,7 +245,7 @@ fn MachineDashboard(
                 </button>
             </header>
 
-            <nav class="machine-page-tabs" aria-label="Machine sections" on:keydown=on_tab_key>
+            <nav class="machine-page-tabs" aria-label="Machine sections">
                 {tabs}
             </nav>
 

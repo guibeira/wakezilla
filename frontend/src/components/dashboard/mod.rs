@@ -45,6 +45,7 @@ pub fn HomePage() -> impl IntoView {
         let route = DashboardRoute::from_path(&location.pathname.get());
         if route != state.route.get_untracked() {
             state.discovery.set(None);
+            state.registration.set(None);
             state.dialog.set(None);
             state.route.set(route);
         }

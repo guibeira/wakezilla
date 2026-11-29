@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{api, models::*};
 use leptos::prelude::*;
-use std::future::Future;
+use std::{collections::HashSet, future::Future};
 
 fn spawn_for_page(owner: StoredValue<Option<Owner>>, future: impl Future<Output = ()> + 'static) {
     owner.with_value(move |owner| {
@@ -335,6 +335,10 @@ pub fn ServicesPage(
         }
         pending.set(true);
         error.set(None);
+        let selected_ports: HashSet<_> = selections
+            .iter()
+            .map(|service| service.local_port)
+            .collect();
         state.spawn(async move {
             match api::import_services(
                 &scan.id,
@@ -345,7 +349,12 @@ pub fn ServicesPage(
             .await
             {
                 Ok(response) => {
-                    state.saved(&scan.machine_mac, response.machine.clone(), false);
+                    let imported = response
+                        .machine
+                        .port_forwards
+                        .into_iter()
+                        .filter(|service| selected_ports.contains(&service.local_port));
+                    state.save_service_changes(&scan.machine_mac, None, imported);
                     if phase.try_get_untracked().is_some() {
                         added.set(response.added);
                         phase.set(Phase::Saved);
