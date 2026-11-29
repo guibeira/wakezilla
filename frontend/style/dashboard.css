@@ -98,9 +98,9 @@ body:has(.dashboard-v2) .landscape { background: linear-gradient(110deg,rgba(20,
 .breadcrumbs > .icon { width: 13px; }
 .breadcrumbs span { color: var(--text); }
 .machine-page-tabs { display: flex; gap: 22px; border-bottom: 1px solid var(--line); margin-bottom: 32px; }
-.machine-page-tabs button { padding: 15px 24px 20px; background: transparent; display: flex; align-items: center; gap: 12px; border-bottom: 3px solid transparent; color: var(--muted); }
-.machine-page-tabs button.active { color: var(--text); border-color: var(--peach); font-weight: 600; }
-.machine-page-tabs button.active .icon { color: var(--peach); }
+.machine-page-tabs a { padding: 15px 24px 20px; background: transparent; display: flex; align-items: center; gap: 12px; border-bottom: 3px solid transparent; color: var(--muted); }
+.machine-page-tabs a.active { color: var(--text); border-color: var(--peach); font-weight: 600; }
+.machine-page-tabs a.active .icon { color: var(--peach); }
 .all-machines { display: flex; flex-direction: column; min-height: 0; height: 100%; }
 .all-machines > :not(.machine-list-scroll) { flex-shrink: 0; }
 .all-machines .machine-list-scroll { flex: 1; min-height: 0; max-height: none; }
@@ -294,7 +294,7 @@ body:has(.dashboard-v2) .landscape { background: linear-gradient(110deg,rgba(20,
   .machine-page-header .machine-glyph.large { width: 64px; height: 64px; }
   .machine-power { margin: 8px 0 0; flex-basis: 100%; }
   .machine-page-tabs { gap: 0; justify-content: space-between; }
-  .machine-page-tabs button { padding: 14px 8px; gap: 6px; font-size: 12px; }
+  .machine-page-tabs a { padding: 14px 8px; gap: 6px; font-size: 12px; }
   .machine-page-tabs .icon { width: 17px; height: 17px; }
   .machine-statistics { gap: 8px; }
   .machine-statistics > div { padding: 14px 12px; }

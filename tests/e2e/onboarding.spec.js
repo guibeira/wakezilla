@@ -86,11 +86,11 @@ test('skips, resumes and completes authenticated onboarding', async ({ page, app
   const popupEvent=page.waitForEvent('popup');await card.locator('.via-wakezilla').click();const popup=await popupEvent;
   await popup.getByRole('heading',{name:'Internal dashboard local fixture',exact:true}).waitFor();await popup.close();
   await page.getByRole('button',{name:'Open machine Browser test NAS',exact:true}).click();
-  await page.getByRole('tab',{name:'Services',exact:true}).focus();await page.keyboard.press('ArrowRight');await page.getByRole('heading',{name:'Machine activity',exact:true}).waitFor();
+  await page.getByRole('link',{name:'Services',exact:true}).focus();await page.keyboard.press('ArrowRight');await page.getByRole('heading',{name:'Machine activity',exact:true}).waitFor();
   await page.locator('.recent-visits tbody tr').first().waitFor();
-  await page.getByRole('tab',{name:'Settings',exact:true}).click();await page.locator('#machine-name').fill('Browser test NAS updated');await page.getByRole('button',{name:'Save changes',exact:true}).click();
+  await page.getByRole('link',{name:'Settings',exact:true}).click();await page.locator('#machine-name').fill('Browser test NAS updated');await page.getByRole('button',{name:'Save changes',exact:true}).click();
   await page.getByText('Changes saved.',{exact:true}).waitFor();
-  await page.getByRole('tab',{name:'Services',exact:true}).click();await page.getByRole('heading',{name:'Your services',exact:true}).waitFor();
+  await page.getByRole('link',{name:'Services',exact:true}).click();await page.getByRole('heading',{name:'Your services',exact:true}).waitFor();
   await page.getByRole('searchbox',{name:'Filter saved services',exact:true}).fill('does-not-exist');await page.getByRole('heading',{name:'No matching services',exact:true}).waitFor();
   await page.getByRole('button',{name:'Clear filters',exact:true}).click();
   for(const width of [390,320,1440]){

@@ -36,12 +36,13 @@ def free_ports(count):
             sock.close()
 
 
-def service(name, title, status=200, delay=0, tls=None, page=True):
+def service(name, title, status=200, gate=None, tls=None, page=True):
     favicon = (Path(__file__).resolve().parents[3] / "tests/fixtures/discovery/favicon.png").read_bytes()
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def do_GET(self):
-            time.sleep(delay)
+            if gate is not None:
+                gate.wait()
             icon_request = self.path.split("?", 1)[0] in ["/assets/favicon.png", "/favicon.ico"]
             marker = "<script>window.grafanaBootData={};</script>" if name == "Grafana" else ""
             description = html.escape(LONG_DESCRIPTION, quote=True) if title == "Operations &amp; Monitoring" else f"{name} service description."
@@ -104,6 +105,7 @@ def main():
     subprocess.run(["openssl", "pkey", "-inform", "DER", "-in", str(fixtures / "private-key.der"), "-out", str(key)], check=True, capture_output=True)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(certificate, key)
+    slow_gate = threading.Event()
     servers = {
         "grafana": service("Grafana", "Grafana"),
         "metadata": service("Grafana", "Operations &amp; Monitoring"),
@@ -114,7 +116,7 @@ def main():
         "portainer": service("Portainer", "Portainer", tls=tls),
         "unknown": service("Internal dashboard", "Internal dashboard"),
         "plex": service("Plex", "Plex Web"),
-        "slow": service("Slow service", "Slow service", delay=8),
+        "slow": service("Slow service", "Slow service", gate=slow_gate),
     }
     ports = {name: server.server_port for name, server in servers.items()}
     backend_port, frontend_port, empty_port, *local_ports = free_ports(54)
@@ -187,7 +189,7 @@ def main():
     (output / "fixture.json").write_text(json.dumps(metadata, indent=2))
     env = dict(os.environ, WAKEZILLA__STORAGE__MACHINES_DB_PATH=str(machines_path),
                WAKEZILLA__STORAGE__ACCESS_HISTORY_PATH=str(output / "access-history.json"),
-               WAKEZILLA__DISCOVERY__REQUEST_TIMEOUT_MS="3000", WAKEZILLA__DISCOVERY__CONNECT_TIMEOUT_MS="500")
+               WAKEZILLA__DISCOVERY__REQUEST_TIMEOUT_MS="60000", WAKEZILLA__DISCOVERY__CONNECT_TIMEOUT_MS="500")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     log = (output / "backend.log").open("wb")
     backend = subprocess.Popen([str(binary), "--no-update-check", "proxy-server", "--port", str(backend_port)], cwd=root, env=env, stdout=log, stderr=log)
@@ -215,6 +217,8 @@ def main():
             except urllib.error.HTTPError as error:
                 response = error
             data = response.read()
+            if self.path.endswith("/cancel") and response.code == 200:
+                slow_gate.set()
             self.send_response(response.code)
             self.send_header("Content-Type", response.headers.get("Content-Type", "application/json"))
             self.send_header("Content-Length", str(len(data)))
@@ -242,6 +246,7 @@ def main():
         print(json.dumps({"url": f"http://127.0.0.1:{frontend_port}", "metadata": str(output / "fixture.json")}), flush=True)
         http.server.ThreadingHTTPServer(("127.0.0.1", frontend_port), Dashboard).serve_forever()
     finally:
+        slow_gate.set()
         backend.terminate()
         try:
             backend.wait(timeout=5)

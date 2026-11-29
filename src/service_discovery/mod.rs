@@ -363,8 +363,13 @@ impl ServiceScanManager {
         // Dropping the stream cancels active I/O and releases all connection permits.
         drop(probes);
         if let Ok(mut data) = job.data() {
-            data.scan.state = state;
-            data.scan.message = message;
+            let cancelled = data.scan.state == ServiceScanState::Cancelling;
+            data.scan.state = if cancelled {
+                ServiceScanState::Cancelled
+            } else {
+                state
+            };
+            data.scan.message = if cancelled { None } else { message };
             data.scan.finished_at_ms = Some(now_ms());
             data.finished = Some(Instant::now());
         }
@@ -448,8 +453,9 @@ async fn probe_port(
         match probe_http(context, ip, port, protocol, allowed, config).await {
             Ok(service) => return Ok(service),
             Err(kind) => {
-                if !matches!(kind, ProbeFailure::Connection)
-                    || matches!(failure, ProbeFailure::Connection)
+                if !matches!(failure, ProbeFailure::Tls)
+                    && (!matches!(kind, ProbeFailure::Connection)
+                        || matches!(failure, ProbeFailure::Connection))
                 {
                     failure = kind;
                 }
@@ -495,8 +501,11 @@ async fn probe_http(
         .map_err(|_| ProbeFailure::Invalid)?;
     let mut original_status = None;
     let mut evidence = Vec::new();
+    let mut fallback = None::<DiscoveredService>;
+    let mut certificate_unverified = false;
     for redirect in 0..=config.max_redirects {
-        let mut response = context
+        certificate_unverified |= context.insecure && url.scheme() == "https";
+        let response = context
             .client
             .get(url.clone())
             .send()
@@ -520,7 +529,22 @@ async fn probe_http(
                 } else {
                     ProbeFailure::Invalid
                 }
-            })?;
+            });
+        let mut response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(mut service) = fallback {
+                    service.http_probe_error = Some(error.code().into());
+                    service.evidence.push(format!(
+                        "Could not follow the HTTP redirect: {}",
+                        error.message()
+                    ));
+                    service.certificate_unverified = certificate_unverified;
+                    return Ok(service);
+                }
+                return Err(error);
+            }
+        };
         let status = *original_status.get_or_insert(response.status().as_u16());
         let server = response
             .headers()
@@ -547,6 +571,28 @@ async fn probe_http(
                     && next.password().is_none()
             }) {
                 evidence.push(format!("HTTP redirect {}", response.status().as_u16()));
+                if fallback.is_none() {
+                    let mut identity = identify::identify(&[], server.as_deref(), plex);
+                    identity.suggest_known_port(port);
+                    fallback = Some(DiscoveredService {
+                        id: format!("{}:{port}", protocol.scheme()),
+                        target_port: port,
+                        protocol,
+                        http_status: Some(status),
+                        http_probe_error: None,
+                        suggested_name: identity.name,
+                        service_kind: identity.kind,
+                        page_title: None,
+                        page_description: None,
+                        favicon_url: None,
+                        server: server.clone(),
+                        evidence: evidence.clone(),
+                        body_truncated: false,
+                        certificate_unverified,
+                        already_configured: false,
+                        local_port: None,
+                    });
+                }
                 url = next;
                 continue;
             }
@@ -592,7 +638,8 @@ async fn probe_http(
         let favicon_url = if let Some(icon_url) = icon_url {
             let key = icon_url.rsplit('/').next().unwrap_or_default();
             // Store absent descriptions too, so a later scan can remove stale detected text.
-            icons::save_metadata(&context.icon_directory, key, product.description.as_deref());
+            icons::save_metadata(&context.icon_directory, key, product.description.as_deref())
+                .await;
             if icons::download(
                 &context.client,
                 &url,
@@ -627,8 +674,7 @@ async fn probe_http(
             server,
             evidence,
             body_truncated: truncated,
-            certificate_unverified: context.insecure
-                && (protocol == ServiceProtocol::Https || url.scheme() == "https"),
+            certificate_unverified,
             already_configured: false,
             local_port: None,
         });

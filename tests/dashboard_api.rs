@@ -642,3 +642,91 @@ async fn completing_one_client_does_not_discard_a_newer_pending_setup() {
     assert_eq!(progress["disposition"], "completed");
     assert_eq!(progress["pending_machine"]["mac"], "02:00:00:00:55:02");
 }
+
+#[tokio::test]
+async fn fresh_storage_starts_onboarding_but_damaged_storage_still_fails() {
+    let dir = TempDir::new().unwrap();
+    let mut config = Config::default();
+    config.server.proxy_port = free_port().await;
+    config.storage.machines_db_path = dir
+        .path()
+        .join("missing.json")
+        .to_string_lossy()
+        .into_owned();
+    config.storage.access_history_path = dir
+        .path()
+        .join("history.json")
+        .to_string_lossy()
+        .into_owned();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let port = config.server.proxy_port;
+    let server_config = config.clone();
+    let server = tokio::spawn(wakezilla::proxy_server::start_with_shutdown(
+        server_config,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let response = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(response) =
+                reqwest::get(format!("http://127.0.0.1:{port}/api/onboarding")).await
+            {
+                break response;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(response.status().is_success());
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["disposition"],
+        "welcome"
+    );
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    std::fs::write(&config.storage.machines_db_path, b"broken database").unwrap();
+    assert!(
+        wakezilla::proxy_server::start_with_shutdown(config, async {})
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn delayed_proxy_start_uses_the_committed_target_and_keeps_the_edited_listener() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir);
+    registered(&s).await;
+    let (target, server) = echo_service("CURRENT TARGET").await;
+    let local = free_port().await;
+    let stale = s.machines.read().await[0].clone();
+    web::start_proxy_if_configured(&stale, &s);
+    let (status, _) = request(
+        &s,
+        "POST",
+        &services(),
+        json!({"name":"Updated","local_port":local,"target_port":target,"protocol":"tcp"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // The queued startup now runs after the service edit has installed a listener.
+    tokio::task::yield_now().await;
+    assert_eq!(get_forward(local).await, "CURRENT TARGET");
+    server.abort();
+    for sender in s.proxies.read().await.values() {
+        sender.send_replace(false);
+    }
+}
+
+#[test]
+fn default_scan_deadline_can_cover_all_filtered_tcp_ports() {
+    let config = wakezilla::config::DiscoveryConfig::default();
+    let waves = 65535u64.div_ceil(config.concurrency as u64);
+    assert!(config.max_duration_secs * 1000 > waves * config.connect_timeout_ms + 60_000);
+}

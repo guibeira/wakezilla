@@ -5,6 +5,8 @@ use scraper::{Html, Selector};
 
 static TITLE: Lazy<Selector> =
     Lazy::new(|| Selector::parse("title").unwrap_or_else(|_| unreachable!("constant selector")));
+static SCRIPTS: Lazy<Selector> =
+    Lazy::new(|| Selector::parse("script").unwrap_or_else(|_| unreachable!("constant selector")));
 static ICONS: Lazy<Selector> = Lazy::new(|| {
     Selector::parse("link[rel][href]").unwrap_or_else(|_| unreachable!("constant selector"))
 });
@@ -56,25 +58,32 @@ pub(crate) fn identify(body: &[u8], server: Option<&str>, plex_header: bool) -> 
                 .collect::<String>()
         })
         .filter(|s| !s.is_empty());
-    let mut icons = document
-        .select(&ICONS)
-        .filter_map(|link| {
-            let rel = link.value().attr("rel")?;
-            let primary = rel
-                .split_ascii_whitespace()
-                .any(|r| r.eq_ignore_ascii_case("icon"));
-            let touch = rel
-                .split_ascii_whitespace()
-                .any(|r| r.eq_ignore_ascii_case("apple-touch-icon"));
-            (primary || touch).then(|| {
-                (
-                    if primary { 0 } else { 1 },
-                    link.value().attr("href").unwrap_or_default().to_owned(),
-                )
-            })
+    let mut primary_icons = Vec::new();
+    let mut touch_icons = Vec::new();
+    for (priority, href) in document.select(&ICONS).filter_map(|link| {
+        let rel = link.value().attr("rel")?;
+        let primary = rel
+            .split_ascii_whitespace()
+            .any(|r| r.eq_ignore_ascii_case("icon"));
+        let touch = rel
+            .split_ascii_whitespace()
+            .any(|r| r.eq_ignore_ascii_case("apple-touch-icon"));
+        (primary || touch).then(|| {
+            (
+                if primary { 0 } else { 1 },
+                link.value().attr("href").unwrap_or_default().to_owned(),
+            )
         })
-        .take(8)
-        .collect::<Vec<_>>();
+    }) {
+        let icons = if priority == 0 {
+            &mut primary_icons
+        } else {
+            &mut touch_icons
+        };
+        if icons.len() < 8 {
+            icons.push(href);
+        }
+    }
     let description = document.select(&DESCRIPTION).find_map(|element| {
         if !element
             .value()
@@ -96,8 +105,11 @@ pub(crate) fn identify(body: &[u8], server: Option<&str>, plex_header: bool) -> 
                 .collect()
         })
     });
-    icons.sort_by_key(|(priority, _)| *priority);
-    let icons = icons.into_iter().map(|(_, href)| href).collect();
+    let icons = primary_icons
+        .into_iter()
+        .chain(touch_icons)
+        .take(8)
+        .collect();
     let base = document
         .select(&BASE)
         .next()
@@ -107,6 +119,11 @@ pub(crate) fn identify(body: &[u8], server: Option<&str>, plex_header: bool) -> 
     let lower_title = title.as_deref().unwrap_or_default().to_ascii_lowercase();
     let title_is =
         |product: &str| lower_title == product || lower_title.starts_with(&format!("{product} -"));
+    let grafana_script = document.select(&SCRIPTS).any(|script| {
+        script
+            .text()
+            .any(|text| text.to_ascii_lowercase().contains("window.grafanabootdata"))
+    });
     let product = if title_is("jellyfin")
         || lower.contains("name=\"application-name\" content=\"jellyfin\"")
     {
@@ -115,7 +132,7 @@ pub(crate) fn identify(body: &[u8], server: Option<&str>, plex_header: bool) -> 
             "jellyfin",
             "Jellyfin page title or application identity",
         ))
-    } else if title_is("grafana") || lower.contains("window.grafanabootdata") {
+    } else if title_is("grafana") || grafana_script {
         Some(("Grafana", "grafana", "Grafana page title or bootstrap data"))
     } else if title_is("portainer") || lower.contains("ng-app=\"portainer\"") {
         Some((
@@ -241,6 +258,30 @@ mod tests {
         let result = identify(long.as_bytes(), None, false);
         assert_eq!(result.name.unwrap().chars().count(), 80);
         assert_eq!(result.title.unwrap().chars().count(), 160);
+    }
+
+    #[test]
+    fn primary_favicons_are_kept_after_many_touch_icons() {
+        let html = format!(
+            "{}<link rel=icon href=primary.png>",
+            "<link rel=apple-touch-icon href=touch.png>".repeat(20)
+        );
+        let result = identify(html.as_bytes(), None, false);
+        assert_eq!(
+            result.icons.first().map(String::as_str),
+            Some("primary.png")
+        );
+        assert_eq!(result.icons.len(), 8);
+    }
+
+    #[test]
+    fn quoted_bootstrap_code_is_not_product_identity() {
+        let result = identify(
+            b"<title>Documentation</title><pre>window.grafanaBootData = {};</pre>",
+            None,
+            false,
+        );
+        assert!(result.kind.is_none());
     }
 
     #[test]

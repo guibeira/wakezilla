@@ -1,7 +1,6 @@
 //! Shared contracts for discovery, review, and import of a client's web services.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 /// Protocol used to open a saved service through its TCP forwarder.
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -221,7 +220,7 @@ pub fn parse_service_ports(input: &str) -> Result<Vec<u16>, String> {
         return Err("The port list is too long.".into());
     }
     let input = input.replace('–', "-");
-    let mut ports = BTreeSet::new();
+    let mut ranges = Vec::new();
     for entry in input.split(',').map(str::trim) {
         let parse = |s: &str| {
             s.trim()
@@ -236,12 +235,28 @@ pub fn parse_service_ports(input: &str) -> Result<Vec<u16>, String> {
             if first > last {
                 return Err("The start of a range must not exceed its end.".into());
             }
-            ports.extend(first..=last);
+            ranges.push((first, last));
         } else {
-            ports.insert(parse(entry)?);
+            let port = parse(entry)?;
+            ranges.push((port, port));
         }
     }
-    Ok(ports.into_iter().collect())
+    ranges.sort_unstable();
+    let mut merged: Vec<(u16, u16)> = Vec::new();
+    for (first, last) in ranges {
+        if let Some(previous) = merged
+            .last_mut()
+            .filter(|previous| first <= previous.1.saturating_add(1))
+        {
+            previous.1 = previous.1.max(last);
+        } else {
+            merged.push((first, last));
+        }
+    }
+    Ok(merged
+        .into_iter()
+        .flat_map(|(first, last)| first..=last)
+        .collect())
 }
 
 #[cfg(test)]
@@ -254,6 +269,16 @@ mod tests {
             parse_service_ports("80, 443, 8000–8002, 8001").unwrap(),
             vec![80, 443, 8000, 8001, 8002]
         );
+    }
+
+    #[test]
+    fn repeated_overlapping_ranges_expand_only_unique_ports() {
+        let input = std::iter::repeat_n("1-65535", 400)
+            .collect::<Vec<_>>()
+            .join(",");
+        let ports = parse_service_ports(&input).unwrap();
+        assert_eq!(ports.len(), 65535);
+        assert_eq!((ports[0], ports[65534]), (1, 65535));
     }
 
     #[test]

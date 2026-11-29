@@ -210,6 +210,7 @@ pub fn MachineDialog(
         }
         let is_new = creating.get_untracked();
         let original_mac = stored.get_untracked().mac;
+        let origin_route = state.route.get_untracked();
         saving.set(true);
         error.set(None);
         feedback.set(String::new());
@@ -239,8 +240,18 @@ pub fn MachineDialog(
             };
             match result {
                 Ok(()) => {
+                    let owns_view = saving.try_get_untracked().is_some()
+                        && state.route.get_untracked() == origin_route;
+                    if embedded
+                        && !is_new
+                        && let Some(current) = state.machines.with_untracked(|machines| {
+                            machines.iter().find(|m| m.mac == original_mac).cloned()
+                        })
+                    {
+                        machine.port_forwards = current.port_forwards;
+                    }
                     state.saved(&original_mac, machine.clone(), is_new);
-                    if embedded && original_mac != machine.mac {
+                    if owns_view && embedded && original_mac != machine.mac {
                         state.go(super::state::DashboardRoute::Machine {
                             mac: machine.mac.clone(),
                             tab: "settings".into(),
@@ -277,19 +288,22 @@ pub fn MachineDialog(
             return;
         }
         let machine = stored.get_untracked();
+        let origin_route = state.route.get_untracked();
         saving.set(true);
         error.set(None);
         state.spawn(async move {
             match api::delete_machine(&machine.mac).await {
                 Ok(()) => {
+                    let owns_view = saving.try_get_untracked().is_some()
+                        && state.route.get_untracked() == origin_route;
                     state.status_epoch.update(|epoch| *epoch += 1);
                     state
                         .machines
                         .update(|machines| machines.retain(|existing| existing.mac != machine.mac));
-                    if saving.try_get_untracked().is_some() {
+                    if owns_view {
                         state.dialog.set(None);
                     }
-                    if embedded {
+                    if embedded && owns_view {
                         state.go(super::state::DashboardRoute::Machines);
                     }
                     state.notify("Machine deleted.", false);

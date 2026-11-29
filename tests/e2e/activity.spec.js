@@ -44,7 +44,7 @@ test('filters visits and maintains responsive tab layouts', async ({ page, app }
     await nav('All machines');
     await page.locator('.machine-grid').getByRole('button',{name:'Open Activity test machine',exact:true}).click();
     check(await page.locator('.service-source').count()===0,'Machine cards repeat their source machine');
-    await page.getByRole('tab',{name:'Activity',exact:true}).click();
+    await page.getByRole('link',{name:'Activity',exact:true}).click();
     await page.locator('.recent-visits tbody tr').nth(5).waitFor();await count(6);await layout();
     check(await page.locator('#activity-period').inputValue()==='7','Default period is not 7 days');
     const ips=await page.locator('.visit-source-ip').allTextContents();
@@ -106,7 +106,7 @@ test('filters visits and maintains responsive tab layouts', async ({ page, app }
     await page.getByRole('button',{name:'Hour',exact:true}).click();await count(8);await layout();
     await page.getByRole('button',{name:'Week',exact:true}).click();await count(8);await layout();
     for(const tab of ['Settings','Services','Activity','Settings','Activity']) {
-      await page.getByRole('tab',{name:tab,exact:true}).click();
+      await page.getByRole('link',{name:tab,exact:true}).click();
       if(tab==='Settings')await page.locator('#machine-form').waitFor();
       if(tab==='Activity')await page.locator('.recent-visits tbody tr').nth(5).waitFor();
       await layout();

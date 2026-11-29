@@ -192,9 +192,16 @@ async fn routed_fixture(
             let routes = routes.clone();
             let seen = seen.clone();
             clients.spawn(async move {
-                let mut input = [0; 8192];
-                let n = socket.read(&mut input).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&input[..n]);
+                let mut input = Vec::new();
+                while !input.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let mut chunk = [0; 1024];
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 || input.len() + n > 8192 {
+                        return;
+                    }
+                    input.extend_from_slice(&chunk[..n]);
+                }
+                let request = String::from_utf8_lossy(&input);
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
                 seen.lock().unwrap().push(path.clone());
                 let response = routes
@@ -468,7 +475,8 @@ async fn oversized_or_html_icons_do_not_discard_a_valid_http_service() {
     for chunked in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let state = state(&dir);
-        let large = vec![b'x'; 128 * 1024];
+        let mut large = include_bytes!("fixtures/discovery/favicon.png").to_vec();
+        large.resize(128 * 1024, 0);
         let body = if chunked {
             let mut b=format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",large.len()).into_bytes();
             b.extend(&large);
@@ -730,10 +738,10 @@ async fn a_conflict_rolls_back_the_entire_batch_and_releases_reserved_ports() {
         &start(&state, &[first.port, second.port], false).await,
     )
     .await;
-    let available = unused_port();
     // Match the forwarder's wildcard bind: Windows can allow separate
     // loopback and wildcard listeners on the same port.
     let occupied = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let available = unused_port();
     let body = json!({"services":[
         {"result_id":scan.results[0].id,"name":"First","local_port":available},
         {"result_id":scan.results[1].id,"name":"Second","local_port":occupied.local_addr().unwrap().port()}
@@ -1063,7 +1071,7 @@ async fn a_non_http_tcp_service_is_reported_without_http_metadata() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
-        for _ in 0..5 {
+        loop {
             let (socket, _) = listener.accept().await.unwrap();
             write_response(socket, b"SSH-2.0-TestService\r\n".to_vec(), Duration::ZERO).await;
         }
@@ -1099,7 +1107,8 @@ async fn a_non_http_tcp_service_is_reported_without_http_metadata() {
         .unwrap()
         .unwrap();
     assert_eq!(reply, "SSH-2.0-TestService\r\n");
-    server.await.unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
     for sender in state.proxies.read().await.values() {
         let _ = sender.send(true);
     }
@@ -1120,4 +1129,132 @@ async fn the_job_deadline_stops_slow_probes_and_preserves_finished_results() {
     assert_eq!(scan.checked_ports, 1);
     assert_eq!(scan.results.len(), 1);
     assert!(scan.message.is_some());
+}
+
+#[tokio::test]
+async fn a_failed_redirect_keeps_the_original_http_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(&dir);
+    let closed = unused_port();
+    let server = fixture(
+        302,
+        "",
+        &format!("Location: http://127.0.0.1:{closed}/\r\n"),
+        Duration::ZERO,
+        false,
+    )
+    .await;
+    let scan = finished(&state, &start(&state, &[server.port, closed], false).await).await;
+    let result = scan
+        .results
+        .iter()
+        .find(|r| r.target_port == server.port)
+        .unwrap();
+    assert_eq!(result.protocol, wakezilla_common::ServiceProtocol::Http);
+    assert_eq!(result.http_status, Some(302));
+    assert!(result.http_probe_error.is_some());
+    assert!(result
+        .evidence
+        .iter()
+        .any(|e| e.contains("Could not follow")));
+}
+
+#[tokio::test]
+async fn intermediate_unverified_https_is_recorded_after_a_return_to_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(&dir);
+    let terminal = fixture(200, "<title>Grafana</title>", "", Duration::ZERO, false).await;
+    let tls = fixture(
+        302,
+        "",
+        &format!("Location: http://127.0.0.1:{}/\r\n", terminal.port),
+        Duration::ZERO,
+        true,
+    )
+    .await;
+    let entry = fixture(
+        302,
+        "",
+        &format!("Location: https://127.0.0.1:{}/\r\n", tls.port),
+        Duration::ZERO,
+        false,
+    )
+    .await;
+    let scan = finished(
+        &state,
+        &start(&state, &[entry.port, tls.port, terminal.port], true).await,
+    )
+    .await;
+    let result = scan
+        .results
+        .iter()
+        .find(|r| r.target_port == entry.port)
+        .unwrap();
+    assert_eq!(result.protocol, wakezilla_common::ServiceProtocol::Http);
+    assert_eq!(result.page_title.as_deref(), Some("Grafana"));
+    assert!(result.certificate_unverified);
+}
+
+#[tokio::test]
+async fn malformed_gif_does_not_hide_the_fallback_favicon_and_etags_support_weak_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(&dir);
+    let png = include_bytes!("fixtures/discovery/favicon.png");
+    let (server, requests) = routed_fixture(vec![
+        (
+            "/",
+            html_response(
+                b"<title>Service</title><link rel=icon href=/broken.gif>",
+                "",
+                200,
+            ),
+        ),
+        (
+            "/broken.gif",
+            html_response(b"GIF89a", "Content-Type: image/gif\r\n", 200),
+        ),
+        (
+            "/favicon.ico",
+            html_response(png, "Content-Type: image/png\r\n", 200),
+        ),
+    ])
+    .await;
+    let scan = finished(&state, &start(&state, &[server.port], false).await).await;
+    let path = scan.results[0].favicon_url.as_ref().unwrap();
+    assert!(requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|path| path == "/favicon.ico"));
+    let (status, headers, body) = icon_response(&state, path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, png);
+    let etag = headers["etag"].to_str().unwrap();
+    for condition in [
+        "*".to_owned(),
+        format!("W/{etag}"),
+        format!("\"unrelated\", W/{etag}"),
+    ] {
+        assert_eq!(
+            icon_response(&state, path, Some(&condition)).await.0,
+            StatusCode::NOT_MODIFIED
+        );
+    }
+    assert_eq!(
+        icon_response(&state, path, Some("\"different\"")).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(request(&state,"POST",&format!("/api/service-scans/{}/import",scan.id),json!({"services":[{"result_id":scan.results[0].id,"name":"Service","local_port":unused_port()}]})).await.0,StatusCode::OK);
+    let cancelled = request(
+        &state,
+        "POST",
+        &format!("/api/service-scans/{}/cancel", scan.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(cancelled.0, StatusCode::OK);
+    assert_eq!(cancelled.1["results"][0]["already_configured"], true);
+    for sender in state.proxies.read().await.values() {
+        sender.send_replace(false);
+    }
 }

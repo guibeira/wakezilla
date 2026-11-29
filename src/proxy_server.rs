@@ -175,7 +175,20 @@ pub async fn start_with_shutdown(
 ) -> Result<()> {
     let port = config.server.proxy_port;
     // A damaged database must not appear to be an empty first-run installation.
-    let initial_machines = web::load_machines_with_config(&config)?;
+    let initial_machines = match web::load_machines_with_config(&config) {
+        Ok(machines) => machines,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Vec::new()
+        }
+        Err(error) => return Err(error),
+    };
+    // Bind before starting background work so a bind failure has no side effects.
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = TcpListener::bind(addr).await?;
 
     let max_access_records = config.storage.max_access_records;
     let access_log = crate::access_log::AccessLog::load_with_config(max_access_records, &config);
@@ -191,12 +204,24 @@ pub async fn start_with_shutdown(
         access_log: Arc::new(RwLock::new(access_log)),
     };
 
-    // Start global monitor
+    // JoinSet aborts periodic work when the server future ends or is dropped.
+    let mut background = tokio::task::JoinSet::new();
     web::start_global_monitor(&state);
+    struct MonitorGuard(AppState);
+    impl Drop for MonitorGuard {
+        fn drop(&mut self) {
+            if let Ok(mut handle) = self.0.monitor_handle.lock() {
+                if let Some(handle) = handle.take() {
+                    handle.abort();
+                }
+            }
+        }
+    }
+    let _monitor = MonitorGuard(state.clone());
 
     {
         let scans = state.service_scans.clone();
-        tokio::spawn(async move {
+        background.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
                 interval.tick().await;
@@ -209,7 +234,7 @@ pub async fn start_with_shutdown(
 
     {
         let flush_state = state.clone();
-        tokio::spawn(async move {
+        background.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.tick().await; // consume the immediate first tick
             loop {
@@ -235,8 +260,6 @@ pub async fn start_with_shutdown(
     let cors_layer = CorsLayer::permissive();
 
     let app = app.layer(ServiceBuilder::new().layer(cors_layer).into_inner());
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = TcpListener::bind(addr).await?;
     info!("listening on http://{}", listener.local_addr()?);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)

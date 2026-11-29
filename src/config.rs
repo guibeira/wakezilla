@@ -74,7 +74,7 @@ impl Default for DiscoveryConfig {
             max_body_bytes: 64 * 1024,
             max_results: 1024,
             result_ttl_secs: 1800,
-            max_duration_secs: 900,
+            max_duration_secs: 1800,
             max_redirects: 3,
         }
     }

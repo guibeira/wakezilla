@@ -171,9 +171,19 @@ pub fn ServiceCatalog(
             .collect::<Vec<_>>();
         items.sort_by_key(|(m, s)| {
             if sort.get() == "machine" {
-                format!("{} {}", m.name.to_lowercase(), name(s).to_lowercase())
+                (
+                    m.name.to_lowercase(),
+                    name(s).to_lowercase(),
+                    m.mac.clone(),
+                    s.local_port,
+                )
             } else {
-                name(s).to_lowercase()
+                (
+                    name(s).to_lowercase(),
+                    m.name.to_lowercase(),
+                    m.mac.clone(),
+                    s.local_port,
+                )
             }
         });
         items

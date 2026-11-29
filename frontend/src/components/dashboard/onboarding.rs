@@ -15,6 +15,9 @@ use wakezilla_common::OnboardingAction;
 pub fn Registration(state: DashboardState) -> impl IntoView {
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None);
+    let completion_failed = RwSignal::new(false);
+    let completed = RwSignal::new(false);
+    let verified = RwSignal::new(false);
     let skip = Callback::new(move |()| {
         if busy.get_untracked() {
             return;
@@ -39,23 +42,29 @@ pub fn Registration(state: DashboardState) -> impl IntoView {
         });
     });
     let complete = Callback::new(move |()| {
-        if busy.get_untracked() {
+        verified.set(true);
+        if busy.get_untracked() || completed.get_untracked() {
             return;
         }
         busy.set(true);
         error.set(None);
+        completion_failed.set(false);
+        let submitted_machine = state.draft_machine.get_untracked();
         state.spawn(async move {
             match api::change_onboarding(&OnboardingAction::Complete {
-                mac: state.draft_machine.get_untracked().mac,
+                mac: submitted_machine.mac.clone(),
             })
             .await
             {
                 Ok(progress) => {
+                    completed.set(true);
+                    state.draft_machine.set(submitted_machine);
                     state.onboarding.set(Some(progress));
                     state.registration.set(Some(RegistrationStage::Success));
                 }
                 Err(message) => {
                     if error.try_get_untracked().is_some() {
+                        completion_failed.set(true);
                         error.set(Some(message));
                     }
                 }
@@ -70,17 +79,20 @@ pub fn Registration(state: DashboardState) -> impl IntoView {
         <ErrorMessage message=error.into()/>
         {move||match state.registration.get().unwrap_or(RegistrationStage::Welcome){
             RegistrationStage::Welcome=>view!{
-                <section class="welcome-layout"><div class="welcome-copy"><p class="eyebrow">"YOUR FIRST WAKEZILLA"</p><img class="welcome-mobile-mascot" src="/images/wakezilla.png" alt="Wakezilla mascot"/><h1>"Your space starts"<br/>"with one machine."</h1><p>"Bring your services and machines together in your own space."</p><div class="welcome-actions"><button class="button button-primary" on:click=move|_|state.registration.set(Some(RegistrationStage::Choose))><Icon name="arrow"/>"Set up my first machine"</button><button class="button button-quiet" disabled=move||busy.get() on:click=move|_|skip.run(())>"Skip for now"</button></div><small>"Connect your machine first. Then find its services."</small></div>
+                <section class="welcome-layout"><div class="welcome-copy"><p class="eyebrow">"YOUR FIRST WAKEZILLA"</p><img class="welcome-mobile-mascot" src="/images/wakezilla.png" alt="Wakezilla mascot"/><h1>"Your space starts"<br/>"with one machine."</h1><p>"Bring your services and machines together in your own space."</p><div class="welcome-actions"><button class="button button-primary" disabled=move||busy.get() on:click=move|_|state.registration.set(Some(RegistrationStage::Choose))><Icon name="arrow"/>"Set up my first machine"</button><button class="button button-quiet" disabled=move||busy.get() on:click=move|_|skip.run(())>"Skip for now"</button></div><small>"Connect your machine first. Then find its services."</small></div>
                     <div class="glass welcome-illustration"><img src="/images/wakezilla.png" alt="Wakezilla mascot"/><h2>"Hello. Ready to connect your network?"</h2><div class="connection-diagram"><span><Icon name="globe"/>"Wakezilla"</span><span class="connection-line"></span><span><Icon name="server"/>"Machine"</span></div><p>"Your first connection appears here."</p></div>
                 </section><ol class="glass welcome-steps"><li><span>"1"</span><div><h3>"Choose a machine"</h3><p>"Find it on the network or enter its details."</p></div></li><li><span>"2"</span><div><h3>"Install the client"</h3><p>"Run two commands on the machine."</p></div></li><li><span>"3"</span><div><h3>"Confirm the connection"</h3><p>"Ready to discover your services."</p></div></li></ol>
             }.into_any(),
-            RegistrationStage::Choose=>view!{<ChooseMachine state on_cancel=skip/>}.into_any(),
+            RegistrationStage::Choose=>view!{<ChooseMachine state busy=Signal::derive(move||busy.get()) on_cancel=skip/>}.into_any(),
             RegistrationStage::Identity=>view!{<MachineIdentity state/>}.into_any(),
             RegistrationStage::Install=>{
+                verified.set(false);
+                completed.set(false);
+                completion_failed.set(false);
                 let machine=state.draft_machine.get_untracked();
-                view!{<section class="onboarding-content install-content"><h1>{format!("Install the client on {}.",machine.name)}</h1><p class="section-intro">"The client connects this machine to Wakezilla. Run these commands on the selected machine."</p><SetupPanel state machine on_back=Callback::new(move|()|state.registration.set(Some(RegistrationStage::Identity))) on_verified=complete on_later=skip/></section>}.into_any()
+                view!{<section class="onboarding-content install-content"><h1>{format!("Install the client on {}.",machine.name)}</h1><p class="section-intro">"The client connects this machine to Wakezilla. Run these commands on the selected machine."</p><SetupPanel state machine busy=Signal::derive(move||busy.get()) on_back=Callback::new(move|()|state.registration.set(Some(RegistrationStage::Identity))) on_verified=complete on_later=Callback::new(move|()|{if verified.get_untracked(){complete.run(());}else{skip.run(());}})/><Show when=move||completion_failed.get()><button class="button button-primary" disabled=move||busy.get() on:click=move|_|complete.run(())>"Retry setup completion"</button></Show></section>}.into_any()
             },
-            RegistrationStage::Resume=>view!{<section class="onboarding-content resume-content"><p class="eyebrow">"CONTINUE SETUP"</p><h1>{move||format!("{} is saved.",state.draft_machine.get().name)}</h1><p>"Pick up where you left off to finish the connection."</p><div class="glass resume-machine"><Icon name="server"/><strong>{move||state.draft_machine.get().name}</strong><code>{move||state.draft_machine.get().ip}</code><span>"Install and connect the client to continue."</span></div><div class="modal-actions"><button class="button" on:click=move|_|state.registration.set(Some(RegistrationStage::Identity))>"Review machine details"</button><button class="button button-primary" on:click=move|_|state.registration.set(Some(RegistrationStage::Install))>"Continue setup"<Icon name="arrow"/></button></div><button class="button button-quiet" disabled=move||busy.get() on:click=move|_|skip.run(())>"Continue later"</button></section>}.into_any(),
+            RegistrationStage::Resume=>view!{<section class="onboarding-content resume-content"><p class="eyebrow">"CONTINUE SETUP"</p><h1>{move||format!("{} is saved.",state.draft_machine.get().name)}</h1><p>"Pick up where you left off to finish the connection."</p><div class="glass resume-machine"><Icon name="server"/><strong>{move||state.draft_machine.get().name}</strong><code>{move||state.draft_machine.get().ip}</code><span>"Install and connect the client to continue."</span></div><div class="modal-actions"><button class="button" disabled=move||busy.get() on:click=move|_|state.registration.set(Some(RegistrationStage::Identity))>"Review machine details"</button><button class="button button-primary" disabled=move||busy.get() on:click=move|_|state.registration.set(Some(RegistrationStage::Install))>"Continue setup"<Icon name="arrow"/></button></div><button class="button button-quiet" disabled=move||busy.get() on:click=move|_|skip.run(())>"Continue later"</button></section>}.into_any(),
             RegistrationStage::Success=>view!{<section class="onboarding-content connection-success"><span class="success-mark"><Icon name="check"/></span><p class="eyebrow">"YOUR FIRST CONNECTION IS READY"</p><h1>{move||format!("{} is connected.",state.draft_machine.get().name)}</h1><p>"Your client is authenticated. Find the services running on this machine."</p><button class="button button-primary" on:click=move|_|state.open_services(state.draft_machine.get_untracked())><Icon name="search"/>"Find services"</button><button class="button button-quiet" on:click=move|_|state.go(DashboardRoute::Machine {mac:state.draft_machine.get_untracked().mac,tab:"services".into()})>"Open machine dashboard"<Icon name="arrow"/></button></section>}.into_any(),
         }}
         <p class="onboarding-footnote">"Your setup is saved as you continue."</p>
@@ -88,7 +100,11 @@ pub fn Registration(state: DashboardState) -> impl IntoView {
 }
 
 #[component]
-fn ChooseMachine(state: DashboardState, on_cancel: Callback<()>) -> impl IntoView {
+fn ChooseMachine(
+    state: DashboardState,
+    busy: Signal<bool>,
+    on_cancel: Callback<()>,
+) -> impl IntoView {
     let interfaces = RwSignal::new(Vec::<NetworkInterface>::new());
     let interface = RwSignal::new(String::new());
     let devices = RwSignal::new(Vec::<DiscoveredDevice>::new());
@@ -110,11 +126,11 @@ fn ChooseMachine(state: DashboardState, on_cancel: Callback<()>) -> impl IntoVie
             Err(message) => error.set(Some(message)),
         }
     });
-    view! {<section class="onboarding-content choose-machine"><p class="eyebrow">"YOUR MACHINE"</p><h1>"Choose a machine to connect."</h1><p class="section-intro">"Find it on your local network or enter its details manually."</p><div class="glass registration-search"><div class="field"><label for="register-interface">"Network interface"</label><select id="register-interface" disabled=move||scanning.get() prop:value=move||interface.get() on:change=move|e|interface.set(event_target_value(&e))><option value="">"Automatic selection"</option>{move||interfaces.get().into_iter().map(|i|view!{<option value=i.name.clone()>{format!("{} · {}",i.name,i.ip)}</option>}).collect_view()}</select></div><button class="button button-primary" disabled=move||scanning.get() on:click=move|_|{scanning.set(true);error.set(None);leptos::task::spawn_local_scoped_with_cancellation(async move{match api::fetch_scan_network(interface.get_untracked()).await{Ok(values)=>devices.set(values),Err(message)=>error.set(Some(message))};scanning.set(false);searched.set(true);});}><Icon name="scan"/>{move||if scanning.get(){"Searching..."}else{"Find machines"}}</button></div>
+    view! {<section class="onboarding-content choose-machine"><p class="eyebrow">"YOUR MACHINE"</p><h1>"Choose a machine to connect."</h1><p class="section-intro">"Find it on your local network or enter its details manually."</p><div class="glass registration-search"><div class="field"><label for="register-interface">"Network interface"</label><select id="register-interface" disabled=move||scanning.get()||busy.get() prop:value=move||interface.get() on:change=move|e|interface.set(event_target_value(&e))><option value="">"Automatic selection"</option>{move||interfaces.get().into_iter().map(|i|view!{<option value=i.name.clone()>{format!("{} · {}",i.name,i.ip)}</option>}).collect_view()}</select></div><button class="button button-primary" disabled=move||scanning.get()||busy.get() on:click=move|_|{scanning.set(true);error.set(None);leptos::task::spawn_local_scoped_with_cancellation(async move{match api::fetch_scan_network(interface.get_untracked()).await{Ok(values)=>devices.set(values),Err(message)=>error.set(Some(message))};scanning.set(false);searched.set(true);});}><Icon name="scan"/>{move||if scanning.get(){"Searching..."}else{"Find machines"}}</button></div>
     <ErrorMessage message=error.into()/><Show when=move||scanning.get()><p role="status">"Searching your local network..."</p></Show>
     <Show when=move||searched.get()&&!scanning.get()&&devices.get().is_empty()&&error.get().is_none()><div class="glass registration-empty"><h2>"No machines found"</h2><p>"Try another interface or add the machine manually."</p></div></Show>
-    <div class="registration-devices">{move||devices.get().into_iter().map(|d|{let added=state.machines.with(|ms|ms.iter().any(|m|m.mac.eq_ignore_ascii_case(&d.mac)));view!{<div class="glass discover-card"><Icon name="server"/><div><strong>{d.hostname.clone().unwrap_or_else(||"Unnamed machine".into())}</strong><code>{d.ip.clone()}</code><small>{d.mac.clone()}</small></div><button class="button" disabled=added on:click=move|_|{let mut m=new_machine();m.name=d.hostname.clone().unwrap_or_default();m.ip=d.ip.clone();m.mac=d.mac.clone();state.draft_machine.set(m);state.registration.set(Some(RegistrationStage::Identity));}>{if added{"Already added"}else{"Choose machine"}}</button></div>}}).collect_view()}</div>
-    <div class="modal-actions"><button class="button" on:click=move|_|on_cancel.run(())>"Continue later"</button><button class="button" on:click=move|_|{state.draft_machine.set(new_machine());state.registration.set(Some(RegistrationStage::Identity));}><Icon name="plus"/>"Add manually"</button></div></section>}
+    <div class="registration-devices">{move||devices.get().into_iter().map(|d|{let added=state.machines.with(|ms|ms.iter().any(|m|m.mac.eq_ignore_ascii_case(&d.mac)));view!{<div class="glass discover-card"><Icon name="server"/><div><strong>{d.hostname.clone().unwrap_or_else(||"Unnamed machine".into())}</strong><code>{d.ip.clone()}</code><small>{d.mac.clone()}</small></div><button class="button" disabled=move||added||busy.get() on:click=move|_|{let mut m=new_machine();m.name=d.hostname.clone().unwrap_or_default();m.ip=d.ip.clone();m.mac=d.mac.clone();state.draft_machine.set(m);state.registration.set(Some(RegistrationStage::Identity));}>{if added{"Already added"}else{"Choose machine"}}</button></div>}}).collect_view()}</div>
+    <div class="modal-actions"><button class="button" disabled=move||busy.get() on:click=move|_|on_cancel.run(())>"Continue later"</button><button class="button" disabled=move||busy.get() on:click=move|_|{state.draft_machine.set(new_machine());state.registration.set(Some(RegistrationStage::Identity));}><Icon name="plus"/>"Add manually"</button></div></section>}
 }
 
 #[component]
@@ -142,10 +158,11 @@ fn MachineIdentity(state: DashboardState) -> impl IntoView {
         }
         busy.set(true);
         error.set(None);
+        let previous_mac = original_mac.get_value();
         state.spawn(async move {
             let existing = state.machines.with_untracked(|ms| {
                 ms.iter()
-                    .find(|m| Some(&m.mac) == original_mac.get_value().as_ref())
+                    .find(|m| Some(&m.mac) == previous_mac.as_ref())
                     .cloned()
             });
             let result = if let Some(current) = existing {
@@ -158,11 +175,24 @@ fn MachineIdentity(state: DashboardState) -> impl IntoView {
                     turn_off_port: machine.turn_off_port,
                     can_be_turned_off: machine.can_be_turned_off,
                     inactivity_period: Some(current.inactivity_period),
-                    port_forwards: Some(current.port_forwards.clone()),
+                    port_forwards: None,
                 };
                 match api::update_machine(&current.mac, &payload).await {
                     Ok(()) => {
-                        machine.port_forwards = current.port_forwards;
+                        machine.port_forwards = state
+                            .machines
+                            .with_untracked(|machines| {
+                                machines
+                                    .iter()
+                                    .find(|m| m.mac == current.mac)
+                                    .map(|m| m.port_forwards.clone())
+                            })
+                            .unwrap_or(current.port_forwards);
+                        state.saved(&current.mac, machine.clone(), false);
+                        if original_mac.try_get_value().is_some() {
+                            original_mac.set_value(Some(machine.mac.clone()));
+                        }
+                        state.draft_machine.set(machine.clone());
                         match api::change_onboarding(&OnboardingAction::Resume {
                             mac: machine.mac.clone(),
                         })
@@ -182,13 +212,18 @@ fn MachineIdentity(state: DashboardState) -> impl IntoView {
             };
             match result {
                 Ok(saved) => {
-                    let previous_mac = original_mac
-                        .get_value()
-                        .unwrap_or_else(|| saved.machine.mac.clone());
-                    let exists = state
-                        .machines
-                        .with_untracked(|ms| ms.iter().any(|m| m.mac == previous_mac));
-                    state.saved(&previous_mac, saved.machine.clone(), !exists);
+                    let previous_mac = previous_mac.unwrap_or_else(|| saved.machine.mac.clone());
+                    let cache_mac = state.machines.with_untracked(|machines| {
+                        machines
+                            .iter()
+                            .find(|m| m.mac == saved.machine.mac || m.mac == previous_mac)
+                            .map(|m| m.mac.clone())
+                    });
+                    state.saved(
+                        cache_mac.as_deref().unwrap_or(&saved.machine.mac),
+                        saved.machine.clone(),
+                        cache_mac.is_none(),
+                    );
                     state.draft_machine.set(saved.machine);
                     state.onboarding.set(Some(saved.onboarding));
                     state.registration.set(Some(RegistrationStage::Install));

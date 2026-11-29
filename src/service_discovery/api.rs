@@ -84,10 +84,8 @@ async fn start(
     body: Result<Json<StartServiceScan>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ServiceScan>), ApiError> {
     let body = payload(body)?;
-    let machine = state
-        .machines
-        .read()
-        .await
+    let machines = state.machines.read().await;
+    let machine = machines
         .iter()
         .find(|m| m.mac == mac)
         .cloned()
@@ -98,14 +96,13 @@ async fn start(
             "Enter a valid host IPv4 address for this machine.",
         ));
     }
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(
-            state
-                .service_scans
-                .start(&machine, body, super::icons::directory(&state.config))?,
-        ),
-    ))
+    // Keep the machine read lock through registration. Configuration writes cancel
+    // scans while holding the write lock, so an obsolete target cannot start later.
+    let scan = state
+        .service_scans
+        .start(&machine, body, super::icons::directory(&state.config))?;
+    drop(machines);
+    Ok((StatusCode::ACCEPTED, Json(scan)))
 }
 
 async fn refresh_configured(state: &AppState, scan: &mut ServiceScan) {
@@ -154,7 +151,9 @@ async fn cancel(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<ServiceScan>, ApiError> {
-    Ok(Json(state.service_scans.cancel(&id)?))
+    let mut scan = state.service_scans.cancel(&id)?;
+    refresh_configured(&state, &mut scan).await;
+    Ok(Json(scan))
 }
 
 async fn import(

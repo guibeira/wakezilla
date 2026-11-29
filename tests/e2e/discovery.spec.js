@@ -3,6 +3,9 @@ const { test, expect } = require('./fixtures');
 test.use({ scenario: 'services' });
 
 test('scans, imports and forwards real HTTP, HTTPS and TCP services', async ({ page, app }) => {
+  // The slow fixture stays blocked until cancellation. Its HTTP timeout exceeds
+  // this test deadline, so navigation cannot race a fixed response delay.
+  test.setTimeout(55_000);
   const { base, fixture } = app;
   const width = page.viewportSize().width;
   page.setDefaultTimeout(15000);page.setDefaultNavigationTimeout(15000);
@@ -45,7 +48,7 @@ test('scans, imports and forwards real HTTP, HTTPS and TCP services', async ({ p
     if(!(await page.locator('.global-navigation').isVisible()))await page.getByRole('button',{name:'Open navigation',exact:true}).click();
     await page.locator('.global-navigation').getByRole('button',{name:'All machines',exact:true}).click();
     await page.locator('.machine-grid').getByRole('button',{name:`Open ${name}`,exact:true}).click();
-    await page.getByRole('tab',{name:'Services',exact:true}).click();
+    await page.getByRole('link',{name:'Services',exact:true}).click();
   };
   const begin = async (ports, insecure = false) => {
     await page.getByRole('radio',{name:/Custom ports/}).check();
@@ -100,6 +103,19 @@ test('scans, imports and forwards real HTTP, HTTPS and TCP services', async ({ p
     check(await existing.locator('input[type=checkbox]').isDisabled(),'Existing service must not be imported twice');
     await noOverflow();
     await page.getByRole('button',{name:`Details for port ${fixture.ports.unknown}`,exact:true}).click();
+    const detailButton = page.getByRole('button',{name:`Details for port ${fixture.ports.unknown}`,exact:true});
+    await page.locator('#discovery-service-name').fill('Discard this name');
+    await page.locator('#discovery-detail-local-port').fill('12345');
+    await page.keyboard.press('Escape');
+    await expect(detailButton).toBeFocused();
+    await detailButton.click();
+    await expect(page.locator('#discovery-service-name')).toHaveValue('Internal dashboard');
+    await expect(page.locator('#discovery-detail-local-port')).not.toHaveValue('12345');
+    await page.locator('#discovery-service-name').fill('Discard with Back');
+    await page.getByRole('button',{name:'Back',exact:true}).click();
+    await expect(detailButton).toBeFocused();
+    await detailButton.click();
+    await expect(page.locator('#discovery-service-name')).toHaveValue('Internal dashboard');
     await page.locator('#discovery-service-name').fill(`Internal dashboard ${width}`);
     await noOverflow();
     await page.getByRole('button',{name:'Use this name',exact:true}).click();

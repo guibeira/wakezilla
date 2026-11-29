@@ -31,7 +31,7 @@ export function focus_dialog() {
     dialog.querySelector('#modal-title')?.focus({preventScroll:true});
 }
 export function focus_machine_tab() {
-    requestAnimationFrame(() => document.querySelector('.machine-page-tabs [aria-selected="true"]')?.focus());
+    requestAnimationFrame(() => document.querySelector('.machine-page-tabs [aria-current="page"]')?.focus());
 }
 export async function prepare_service_icon(file, maxBytes, size) {
     if (!file.size || file.size > maxBytes) throw new Error('Choose an image up to 2 MB.');

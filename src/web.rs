@@ -278,6 +278,16 @@ pub fn load_machines_from_path<P: AsRef<Path>>(path: P) -> Result<Vec<Machine>> 
     let machines: Vec<Machine> =
         serde_json::from_str(&data).with_context(|| "Failed to parse machines database")?;
 
+    let mut owners = std::collections::HashSet::new();
+    for machine in &machines {
+        for service in &machine.port_forwards {
+            anyhow::ensure!(
+                owners.insert(service.local_port),
+                "Local port {} has more than one service owner",
+                service.local_port
+            );
+        }
+    }
     info!(
         "Successfully loaded {} machines from database at {}",
         machines.len(),
@@ -364,63 +374,45 @@ pub(crate) fn start_reserved_proxy(
 }
 
 pub fn start_proxy_if_configured(machine: &Machine, state: &AppState) {
-    // Configure the timer before spawning forwarders so an old forwarder cannot
-    // restore a timer after an edit disables automatic shutdown.
-    if let Some(port) = machine
-        .turn_off_port
-        .filter(|_| machine.can_be_turned_off && !machine.port_forwards.is_empty())
-    {
-        state.turn_off_limiter.initialize_machine(machine, port);
-    } else {
-        state.turn_off_limiter.remove_machine(&machine.mac);
-    }
-    for pf in &machine.port_forwards {
-        let remote_addr = SocketAddr::new(machine.ip.into(), pf.target_port);
-        let local_port = pf.local_port;
-        let machine_clone = machine.clone();
-        let config_clone = state.config.clone();
-
-        let (tx, rx) = watch::channel(true);
-        // The key for the proxy should probably include the port to be unique
-        let proxy_key = format!("{}-{}-{}", machine.mac, local_port, pf.target_port);
-
-        let proxies_clone = state.proxies.clone();
-        let limiter_clone = state.turn_off_limiter.clone();
-        let access_log_clone = state.access_log.clone();
-        let machines_clone = state.machines.clone();
-        tokio::spawn(async move {
-            let mut proxies = proxies_clone.write().await;
-            proxies.insert(proxy_key.clone(), tx);
-
-            // We can't hold the lock across the await, so we need to drop it here
-            drop(proxies);
-
-            let result = async {
-                let listener =
-                    tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, local_port)).await?;
-                limiter_clone
-                    .run_listener(
-                        listener,
-                        remote_addr,
-                        machine_clone,
-                        rx,
-                        forward::ProxyRuntime {
-                            config: config_clone,
-                            access_log: access_log_clone,
-                            machines: Some(machines_clone),
-                        },
-                    )
-                    .await
+    let mac = machine.mac.clone();
+    let state = state.clone();
+    tokio::spawn(async move {
+        // Use the same lock order as configuration writes. A delayed startup must
+        // use the committed machine and must not replace an edited listener.
+        let machines = state.machines.read().await;
+        let Some(machine) = machines.iter().find(|machine| machine.mac == mac) else {
+            return;
+        };
+        let mut proxies = state.proxies.write().await;
+        if let Some(port) = machine
+            .turn_off_port
+            .filter(|_| machine.can_be_turned_off && !machine.port_forwards.is_empty())
+        {
+            state.turn_off_limiter.initialize_machine(machine, port);
+        } else {
+            state.turn_off_limiter.remove_machine(&machine.mac);
+        }
+        for service in &machine.port_forwards {
+            let key = format!(
+                "{}-{}-{}",
+                machine.mac, service.local_port, service.target_port
+            );
+            if proxies.get(&key).is_some_and(|sender| !sender.is_closed()) {
+                continue;
             }
-            .await;
-            if let Err(e) = result {
-                error!(
-                    "Forwarder for {} -> {} failed: {}",
-                    local_port, remote_addr, e
-                );
+            match reserve_proxy_listener(service.local_port) {
+                Ok(listener) => {
+                    let sender =
+                        start_reserved_proxy(machine.clone(), service.clone(), listener, &state);
+                    proxies.insert(key, sender);
+                }
+                Err(error) => error!(
+                    "Forwarder for {} -> {}:{} failed: {}",
+                    service.local_port, machine.ip, service.target_port, error
+                ),
             }
-        });
-    }
+        }
+    });
 }
 
 pub fn start_global_monitor(state: &AppState) {
@@ -492,6 +484,20 @@ mod tests {
     #[test]
     fn validate_mac_rejects_bad_input() {
         assert!(validate_mac("zz:zz:zz:zz:zz:zz").is_err());
+    }
+
+    #[test]
+    fn duplicate_local_ports_are_rejected_without_changing_the_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("machines.json");
+        let machine = serde_json::json!({"name":"NAS","mac":"02:00:00:00:00:01","ip":"127.0.0.1","turn_off_port":null,"can_be_turned_off":false,"inactivity_period":0,"port_forwards":[{"name":"HTTP","local_port":18080,"target_port":80}]});
+        let bytes = serde_json::to_vec(&vec![machine.clone(), machine]).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(load_machines_from_path(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("18080"));
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]

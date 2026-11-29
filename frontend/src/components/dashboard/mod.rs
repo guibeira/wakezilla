@@ -31,6 +31,8 @@ pub fn HomePage() -> impl IntoView {
     let light = RwSignal::new(browser::initial_theme());
     let menu = RwSignal::new(false);
     let booted = RwSignal::new(false);
+    let onboarding_error = RwSignal::new(None::<String>);
+    let onboarding_loading = RwSignal::new(false);
     let dialog = NodeRef::<leptos::html::Dialog>::new();
     let location = leptos_router::hooks::use_location();
     let navigate = leptos_router::hooks::use_navigate();
@@ -43,24 +45,24 @@ pub fn HomePage() -> impl IntoView {
         let route = DashboardRoute::from_path(&location.pathname.get());
         if route != state.route.get_untracked() {
             state.discovery.set(None);
+            state.dialog.set(None);
             state.route.set(route);
         }
         menu.set(false);
     });
-    Effect::new(move |_| {
-        state.refresh.get();
-        state.loading.set(true);
-        state.error.set(None);
+    let load_onboarding = Callback::new(move |()| {
+        if onboarding_loading.get_untracked() {
+            return;
+        }
+        onboarding_loading.set(true);
+        onboarding_error.set(None);
         state.spawn(async move {
-            let result = async {
-                Ok::<_, String>((api::fetch_machines().await?, api::get_onboarding().await?))
-            }
-            .await;
-            match result {
-                Ok((machines, progress)) => {
-                    state.machines.set(machines);
+            match api::get_onboarding().await {
+                Ok(progress) => {
                     if !booted.get_untracked() {
-                        if progress.disposition == wakezilla_common::OnboardingDisposition::Welcome
+                        if state.registration.get_untracked().is_none()
+                            && progress.disposition
+                                == wakezilla_common::OnboardingDisposition::Welcome
                         {
                             if let Some(machine) = &progress.pending_machine {
                                 state.draft_machine.set(machine.clone());
@@ -77,6 +79,19 @@ pub fn HomePage() -> impl IntoView {
                     }
                     state.onboarding.set(Some(progress));
                 }
+                Err(message) => onboarding_error.set(Some(message)),
+            }
+            onboarding_loading.set(false);
+        });
+    });
+    load_onboarding.run(());
+    Effect::new(move |_| {
+        state.refresh.get();
+        state.loading.set(true);
+        state.error.set(None);
+        state.spawn(async move {
+            match api::fetch_machines().await {
+                Ok(machines) => state.machines.set(machines),
                 Err(message) => state.error.set(Some(message)),
             }
             state.loading.set(false);
@@ -145,6 +160,7 @@ pub fn HomePage() -> impl IntoView {
                             <div class="sidebar-connection"><Icon name="network"/><span>"Connected to Wakezilla"</span></div>
                         </aside>
                         <div class="main-content">
+                            <Show when=move||onboarding_error.get().is_some()><div class="pending-setup" role="alert"><span>{move||onboarding_error.get()}</span><button class="button" disabled=move||onboarding_loading.get() on:click=move|_|load_onboarding.run(())>"Retry setup status"</button></div></Show>
                             <Show when=move||state.onboarding.get().is_some_and(|p|p.pending_machine.is_some())><div class="pending-setup"><Icon name="terminal"/><span>"A client setup is waiting to be completed."</span><button class="button" on:click=move|_|resume()>"Continue setup"<Icon name="arrow"/></button></div></Show>
                             <Show when=move||state.discovery.get().is_none() fallback=move||state.discovery.get().map(|machine|view!{<services::ServicesPage state initial=machine start=true/>})>
                                 {move||match state.route.get(){

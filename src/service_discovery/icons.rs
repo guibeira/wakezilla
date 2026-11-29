@@ -28,6 +28,21 @@ use wakezilla_common::{
 
 pub(crate) const MAX_ICON_BYTES: usize = 64 * 1024;
 
+static CACHE_IO: once_cell::sync::Lazy<std::sync::Arc<tokio::sync::Semaphore>> =
+    once_cell::sync::Lazy::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+
+async fn cache_io<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let permit = CACHE_IO.clone().acquire_owned().await.ok()?;
+    // Cancellation stops waiting, but an already-started atomic write may finish.
+    // Its permit stays with the blocking task, so pending disk work remains bounded.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .ok()
+}
+
 pub(crate) fn directory(config: &Config) -> PathBuf {
     PathBuf::from(&config.storage.machines_db_path).with_extension("service-icons")
 }
@@ -75,7 +90,23 @@ fn content_type(bytes: &[u8]) -> Option<&'static str> {
         return Some("image/x-icon");
     }
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some("image/gif");
+        let mut options = gif::DecodeOptions::new();
+        options.set_memory_limit(gif::MemoryLimit::Bytes(std::num::NonZeroU64::new(
+            4 * 1024 * 1024,
+        )?));
+        options.check_frame_consistency(true);
+        let mut reader = options.read_info(Cursor::new(bytes)).ok()?;
+        if !(1..=4096).contains(&reader.width()) || !(1..=4096).contains(&reader.height()) {
+            return None;
+        }
+        let mut frames = 0;
+        while reader.read_next_frame().ok()?.is_some() {
+            frames += 1;
+            if frames > 256 {
+                return None;
+            }
+        }
+        return (frames > 0).then_some("image/gif");
     }
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         return Some("image/jpeg");
@@ -199,16 +230,24 @@ pub(crate) struct PageMetadata {
     pub description: Option<String>,
 }
 
-pub(crate) fn save_metadata(directory: &FsPath, key: &str, description: Option<&str>) {
+pub(crate) async fn save_metadata(directory: &FsPath, key: &str, description: Option<&str>) {
     if !valid_key(key) {
         return;
     }
     if let Ok(bytes) = serde_json::to_vec(&PageMetadata {
         description: description.map(str::to_owned),
     }) {
-        if let Err(error) = save_file(directory, &format!("{key}.metadata.json"), &bytes) {
-            tracing::debug!("Could not cache service metadata: {error}");
-        }
+        let directory = directory.to_owned();
+        let name = format!("{key}.metadata.json");
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            cache_io(move || {
+                if let Err(error) = save_file(&directory, &name, &bytes) {
+                    tracing::debug!("Could not cache service metadata: {error}");
+                }
+            }),
+        )
+        .await;
     }
 }
 
@@ -307,9 +346,12 @@ pub(crate) async fn download(
                 continue;
             }
             if let Some(bytes) = fetch(client, url, page, allowed, redirects).await {
-                match save(directory, key, &bytes) {
-                    Ok(()) => return true,
-                    Err(error) => tracing::debug!(%error,"Could not cache a service favicon"),
+                let directory = directory.to_owned();
+                let key = key.to_owned();
+                match cache_io(move || save(&directory, &key, &bytes)).await {
+                    Some(Ok(())) => return true,
+                    Some(Err(error)) => tracing::debug!(%error,"Could not cache a service favicon"),
+                    None => return false,
                 }
             }
         }
@@ -317,7 +359,19 @@ pub(crate) async fn download(
     })
     .await
     .unwrap_or(false);
-    downloaded || read(directory, key).is_some()
+    if downloaded {
+        return true;
+    }
+    let directory = directory.to_owned();
+    let key = key.to_owned();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        cache_io(move || read(&directory, &key).is_some()),
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
 }
 
 async fn serve(
@@ -356,9 +410,12 @@ async fn serve(
         headers.insert(header::ETAG, value);
     }
     if request
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        == Some(&etag)
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|value| value == "*" || value.strip_prefix("W/").unwrap_or(value) == etag)
     {
         (StatusCode::NOT_MODIFIED, headers).into_response()
     } else {
@@ -369,6 +426,33 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gif_headers_require_complete_decodable_frames() {
+        for invalid in [
+            &b"GIF89a"[..],
+            &b"GIF87a"[..],
+            &b"GIF89a\x01\x00\x01\x00\x80\x00\x00"[..],
+        ] {
+            assert_eq!(content_type(invalid), None);
+        }
+        let mut bytes = Vec::new();
+        {
+            let mut encoder =
+                gif::Encoder::new(&mut bytes, 1, 1, &[0, 0, 0, 255, 255, 255]).unwrap();
+            encoder
+                .write_frame(&gif::Frame {
+                    width: 1,
+                    height: 1,
+                    buffer: std::borrow::Cow::Owned(vec![0]),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert_eq!(content_type(&bytes), Some("image/gif"));
+        bytes.truncate(15);
+        assert_eq!(content_type(&bytes), None);
+    }
+
     #[test]
     fn cache_keys_are_canonical_and_cannot_escape_the_directory() {
         assert!(valid_key("http-7f000001-0050"));

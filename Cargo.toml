@@ -93,6 +93,7 @@ tar = "0.4"
 tempfile = "3"
 base64 = "0.22.1"
 png = "0.18"
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"], optional = true }

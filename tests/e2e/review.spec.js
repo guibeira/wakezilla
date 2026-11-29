@@ -1,0 +1,252 @@
+const { test, expect } = require('./fixtures');
+
+test.use({ scenario: 'services' });
+
+const MAC = '02:AA:BB:CC:DD:01';
+const machine = (name = 'Review NAS', mac = MAC) => ({
+  name, mac, ip: '127.0.0.1', machine_type: 'nas', description: null,
+  can_be_turned_off: true, turn_off_port: 3001, inactivity_period: 0,
+  port_forwards: [{ name: 'Review service', local_port: 32100, target_port: 80, protocol: 'http' }],
+});
+const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+
+async function mockDashboard(page, overrides = {}) {
+  const state = { machines: [machine()], progress: { disposition: 'completed', pending_machine: null, pending_registered: false }, setup: 'verified', calls: [], ...overrides };
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const path = decodeURIComponent(new URL(request.url()).pathname);
+    const method = request.method();
+    const body = method === 'GET' ? null : request.postDataJSON();
+    state.calls.push({ path, method, body });
+    const send = (json, status = 200) => route.fulfill({ status, json });
+    if (state.handle && await state.handle({ route, request, path, method, body, send })) return;
+    if (path === '/api/onboarding') {
+      if (method === 'PUT') {
+        if (body.action === 'complete' || body.action === 'skip') state.progress = { disposition: body.action === 'complete' ? 'completed' : 'skipped', pending_machine: null, pending_registered: false };
+        if (body.action === 'resume') state.progress = { disposition: 'welcome', pending_machine: state.machines.find(m => m.mac === body.mac), pending_registered: true };
+      }
+      return send(state.progress);
+    }
+    if (path === '/api/machines' && method === 'GET') return send(state.machines);
+    if (path === '/api/interfaces') return send([]);
+    if (path === '/api/machines/delete') { state.machines = state.machines.filter(m => m.mac !== body.mac); return send({}); }
+    if (path.startsWith('/api/service-icons/')) return send({}, 404);
+    const match = path.match(/^\/api\/machines\/([^/]+)(.*)$/);
+    if (match) {
+      const [, mac, action] = match;
+      const current = state.machines.find(m => m.mac === mac);
+      if (!current) return send({ error: 'Machine not found.' }, 404);
+      if (action === '/is-on') return send({ is_on: true });
+      if (action === '/shutdown-setup' || action === '/shutdown-setup/verify') return send({ status: state.setup });
+      if (action === '/service-scans' && method === 'GET') return send(null);
+      if (action === '/access-history') return send({ services: [] });
+      if (action === '/services' && method === 'POST') { current.port_forwards.push(body); return send(current, 201); }
+      if (!action && method === 'GET') return send(current);
+      if (!action && method === 'PUT') {
+        const updated = { ...current, ...body, port_forwards: body.port_forwards ?? current.port_forwards };
+        state.machines = state.machines.map(m => m.mac === mac ? updated : m);
+        return send({});
+      }
+    }
+    throw new Error(`Unexpected review fixture request: ${method} ${path}`);
+  });
+  return state;
+}
+
+async function nav(page, name) {
+  if (!await page.locator('.global-navigation').isVisible()) await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
+  await page.locator('.global-navigation').getByRole('button', { name, exact: true }).click();
+}
+async function addService(page, name, port) {
+  await page.getByRole('button', { name: 'Add service', exact: true }).click();
+  await page.locator('#service-name').fill(name);
+  await page.locator('#service-local-port').fill(String(port));
+  await page.locator('#service-target-port').fill('80');
+  await page.getByRole('button', { name: 'Save service', exact: true }).click();
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+}
+
+test('keeps services available after setup errors and canonicalizes bookmarked MACs', async ({ page, app }) => {
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  let fail = true;
+  const state = await mockDashboard(page, { handle: async ({ path, method, send }) => {
+    if (path === '/api/onboarding' && method === 'GET' && fail) { await send({ error: 'Setup unavailable' }, 500); return true; }
+  }});
+  await page.goto(`${app.base}/machines/${MAC.toLowerCase()}/services`);
+  await expect(page.getByRole('heading', { name: 'Review service', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Shut down', exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Activity', exact: true })).toHaveAttribute('href', `/machines/${MAC}/activity`);
+  await addService(page, 'Canonical service', 32101);
+  expect(state.machines[0].port_forwards).toHaveLength(2);
+  fail = false;
+  await page.getByRole('button', { name: 'Retry setup status', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Retry setup status', exact: true })).toHaveCount(0);
+  await page.getByRole('link', { name: 'Settings', exact: true }).click();
+  // A settings save must update power actions without recreating the page header.
+  await page.locator('#machine-shutdown-enabled').uncheck();
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect(page.getByText('Changes saved.', { exact: true })).toBeVisible();
+  await expect(page.locator('.machine-power')).toHaveText('Set up client');
+  await page.getByRole('link', { name: 'Services', exact: true }).click();
+  // Browser history changes must dismiss a power confirmation from the old view.
+  state.machines[0].can_be_turned_off = true;
+  await page.reload();
+  await page.getByRole('button', { name: 'Shut down', exact: true }).click();
+  await page.goBack();
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('does not overwrite newly saved services or redirect after a late settings response', async ({ page, app }) => {
+  const waiting = deferred(), release = deferred();
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  let state;
+  state = await mockDashboard(page, { handle: async ({ path, method, body, send }) => {
+    if (path === `/api/machines/${MAC}` && method === 'PUT') {
+      expect(body.port_forwards).toBeNull();
+      state.machines[0] = { ...state.machines[0], ...body, port_forwards: state.machines[0].port_forwards };
+      waiting.resolve(); await release.promise; await send({}); return true;
+    }
+  }});
+  await page.goto(`${app.base}/machines/${MAC}/settings`);
+  await page.locator('#machine-name').fill('Renamed NAS');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await waiting.promise;
+  await page.getByRole('link', { name: 'Services', exact: true }).click();
+  await addService(page, 'Saved during settings', 32101);
+  release.resolve();
+  await expect(page.getByRole('heading', { name: 'Renamed NAS', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Saved during settings', exact: true })).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`/machines/${MAC}/services$`));
+  await nav(page, 'All services');
+  await expect(page.getByRole('heading', { name: 'Saved during settings', exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('retries setup completion without Skip and keeps a renamed identity after Resume fails', async ({ page, app }) => {
+  let resumeFails = true, completeFails = true;
+  const submitted = [], completeWaiting = deferred(), completeRelease = deferred();
+  let state;
+  state = await mockDashboard(page, { progress: { disposition: 'welcome', pending_machine: machine(), pending_registered: true }, setup: 'pending', handle: async ({ path, method, body, send }) => {
+    if (path === '/api/onboarding' && method === 'PUT' && body.action === 'resume' && resumeFails) {
+      resumeFails = false; await send({ error: 'Resume retry required' }, 500); return true;
+    }
+    if (path.startsWith('/api/machines/') && method === 'PUT') submitted.push(path);
+    if (path === '/api/onboarding' && method === 'PUT' && body.action === 'complete') {
+      if (completeFails) { completeFails = false; await send({ error: 'Completion retry required' }, 500); return true; }
+      completeWaiting.resolve(); await completeRelease.promise;
+    }
+  }});
+  await page.goto(app.base);
+  await page.getByRole('button', { name: 'Review machine details', exact: true }).click();
+  await page.locator('#register-mac').fill('02:AA:BB:CC:DD:02');
+  await page.getByRole('button', { name: 'Save and install client', exact: true }).click();
+  await expect(page.getByText('Resume retry required', { exact: true })).toBeVisible();
+  state.setup = 'verified';
+  await page.getByRole('button', { name: 'Save and install client', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Retry setup completion', exact: true })).toBeVisible();
+  expect(submitted).toEqual([`/api/machines/${MAC}`, '/api/machines/02:AA:BB:CC:DD:02']);
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await completeWaiting.promise;
+  await expect(page.getByRole('button', { name: 'View machine', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Done', exact: true })).toBeDisabled();
+  completeRelease.resolve();
+  await expect(page.getByRole('heading', { name: 'Review NAS is connected.', exact: true })).toBeVisible();
+  expect(state.calls.filter(c => c.body?.action === 'skip')).toHaveLength(0);
+  expect(state.calls.filter(c => c.body?.action === 'complete')).toHaveLength(2);
+  expect(state.machines).toHaveLength(1);
+});
+
+test('disables both welcome choices while Skip is pending', async ({ page, app }) => {
+  const pending = deferred(), release = deferred();
+  await mockDashboard(page, { machines: [], progress: { disposition: 'welcome', pending_machine: null, pending_registered: false }, handle: async ({ path, body }) => {
+    if (path === '/api/onboarding' && body?.action === 'skip') { pending.resolve(); await release.promise; }
+  }});
+  await page.goto(app.base);
+  await page.getByRole('button', { name: 'Skip for now', exact: true }).click();
+  await pending.promise;
+  await expect(page.getByRole('button', { name: 'Set up my first machine', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Skip for now', exact: true })).toBeDisabled();
+  release.resolve();
+  await expect(page.getByRole('heading', { name: 'All services', exact: true })).toBeVisible();
+});
+
+test('keeps a terminal scan and imported services after delayed cancel and refresh replies', async ({ page, app }) => {
+  const cancelWaiting = deferred(), cancelRelease = deferred(), refreshWaiting = deferred(), refreshRelease = deferred();
+  let cancelled = false, refresh = false, state;
+  const scan = status => ({
+    id: 'controlled-scan', machine_mac: MAC, machine_ip: '127.0.0.1', state: status,
+    total_ports: 2, checked_ports: 1, created_at_ms: Date.now(), finished_at_ms: status === 'cancelled' ? Date.now() : null, message: null,
+    errors: { connection: 0, timeout: 0, tls: 0, invalid_response: 0 }, issues: [],
+    results: [{ id: 'http:81', target_port: 81, protocol: 'http', http_status: 200, suggested_name: 'Grafana', service_kind: 'grafana', page_title: 'Grafana', page_description: null, favicon_url: null, server: null, evidence: [], body_truncated: false, certificate_unverified: false, already_configured: false, local_port: null }],
+  });
+  state = await mockDashboard(page, { handle: async ({ path, method, send }) => {
+    if (path === `/api/machines/${MAC}/service-scans` && method === 'POST') { await send(scan('running'), 202); return true; }
+    if (path === '/api/service-scans/controlled-scan') { await send(scan(cancelled ? 'cancelled' : 'running')); return true; }
+    if (path === '/api/service-scans/controlled-scan/cancel') {
+      cancelled = true; cancelWaiting.resolve(); await cancelRelease.promise; await send(scan('cancelling')); return true;
+    }
+    if (path === `/api/machines/${MAC}` && method === 'GET' && cancelled) {
+      const original = structuredClone(state.machines[0]); refresh = true; refreshWaiting.resolve();
+      await refreshRelease.promise; await send(original); return true;
+    }
+    if (path === '/api/service-scans/controlled-scan/import') {
+      state.machines[0].port_forwards.push({ name: 'Grafana', local_port: 32101, target_port: 81, protocol: 'http' });
+      await send({ machine: state.machines[0], added: 1, already_configured: 0 }); return true;
+    }
+  }});
+  await page.goto(`${app.base}/machines/${MAC}/services`);
+  await page.getByRole('button', { name: 'Find services', exact: true }).click();
+  await page.getByRole('button', { name: 'Start scan', exact: true }).click();
+  await page.getByRole('button', { name: 'Stop scan', exact: true }).click();
+  await cancelWaiting.promise;
+  await expect(page.getByText('Scan stopped', { exact: true })).toBeVisible();
+  await refreshWaiting.promise;
+  expect(refresh).toBe(true);
+  const cancelResponse = page.waitForResponse(response => response.url().endsWith('/cancel'));
+  cancelRelease.resolve(); await cancelResponse;
+  await expect(page.getByRole('button', { name: 'Add 1 service', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'Add 1 service', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Grafana', exact: true })).toBeVisible();
+  const refreshResponse = page.waitForResponse(response => decodeURIComponent(new URL(response.url()).pathname) === `/api/machines/${MAC}`);
+  refreshRelease.resolve(); await refreshResponse;
+  await expect(page.getByRole('heading', { name: 'Grafana', exact: true })).toBeVisible();
+  await expect(page.locator('.service-card')).toHaveCount(2);
+});
+
+test('late machine rename and deletion preserve the current route and editor', async ({ page, app }) => {
+  const renamed = deferred(), releaseRename = deferred(), deleted = deferred(), releaseDelete = deferred();
+  const other = machine('Other NAS', '02:AA:BB:CC:DD:03');
+  let state;
+  state = await mockDashboard(page, { machines: [machine(), other], handle: async ({ path, method, body, send }) => {
+    if (path === `/api/machines/${MAC}` && method === 'PUT') {
+      state.machines[0] = { ...state.machines[0], ...body, port_forwards: state.machines[0].port_forwards };
+      renamed.resolve(); await releaseRename.promise; await send({}); return true;
+    }
+    if (path === '/api/machines/delete') {
+      state.machines = state.machines.filter(m => m.mac !== body.mac);
+      deleted.resolve(); await releaseDelete.promise; await send({}); return true;
+    }
+  }});
+  await page.goto(`${app.base}/machines/${MAC}/settings`);
+  await page.locator('#machine-mac').fill('02:AA:BB:CC:DD:02');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await renamed.promise;
+  await nav(page, 'All machines');
+  await page.getByRole('button', { name: 'Open Other NAS', exact: true }).click();
+  releaseRename.resolve();
+  await expect(page).toHaveURL(/\/machines\/02:AA:BB:CC:DD:03\/services$/);
+  await nav(page, 'All machines');
+  await page.getByRole('button', { name: 'Open Review NAS', exact: true }).click();
+  await page.getByRole('link', { name: 'Settings', exact: true }).click();
+  await page.getByRole('button', { name: 'Delete machine', exact: true }).click();
+  await page.getByRole('button', { name: 'Delete machine', exact: true }).click();
+  await deleted.promise;
+  await nav(page, 'All machines');
+  await page.getByRole('button', { name: 'Open Other NAS', exact: true }).click();
+  await page.getByRole('button', { name: 'Add service', exact: true }).click();
+  await page.locator('#service-name').fill('Keep my draft');
+  releaseDelete.resolve();
+  await expect(page).toHaveURL(/\/machines\/02:AA:BB:CC:DD:03\/services$/);
+  await expect(page.locator('#service-name')).toHaveValue('Keep my draft');
+});
