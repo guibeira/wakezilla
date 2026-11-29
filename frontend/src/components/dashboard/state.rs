@@ -3,7 +3,13 @@ use crate::{
     models::{Machine, PortForward, ShutdownSetupStatus},
 };
 use leptos::prelude::*;
-use std::{collections::HashMap, future::Future};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, Weak},
+};
+
+type ServiceWriteLocks = HashMap<(String, u16), Weak<futures::lock::Mutex<()>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MachineStatus {
@@ -84,6 +90,7 @@ pub struct DashboardState {
     pub draft_machine: RwSignal<Machine>,
     pub onboarding: RwSignal<Option<wakezilla_common::OnboardingState>>,
     pub onboarding_epoch: RwSignal<u64>,
+    pub registration_save_id: RwSignal<u64>,
     pub shutdown_setup_epoch: RwSignal<u64>,
     pub navigate: StoredValue<Option<Callback<String>>>,
     pub machines: RwSignal<Vec<Machine>>,
@@ -98,6 +105,7 @@ pub struct DashboardState {
     pub toast: RwSignal<Option<(String, bool)>>,
     toast_id: RwSignal<u64>,
     owner: StoredValue<Option<Owner>>,
+    service_write_locks: StoredValue<ServiceWriteLocks>,
 }
 impl DashboardState {
     pub fn new() -> Self {
@@ -107,6 +115,7 @@ impl DashboardState {
             draft_machine: RwSignal::new(super::new_machine()),
             onboarding: RwSignal::new(None),
             onboarding_epoch: RwSignal::new(0),
+            registration_save_id: RwSignal::new(0),
             shutdown_setup_epoch: RwSignal::new(0),
             navigate: StoredValue::new(None),
             machines: RwSignal::new(vec![]),
@@ -121,6 +130,7 @@ impl DashboardState {
             toast: RwSignal::new(None),
             toast_id: RwSignal::new(0),
             owner: StoredValue::new(Owner::current()),
+            service_write_locks: StoredValue::new(HashMap::new()),
         }
     }
     pub fn set_onboarding(self, progress: wakezilla_common::OnboardingState) {
@@ -229,6 +239,37 @@ impl DashboardState {
                 self.onboarding.set(Some(progress));
             }
         }
+    }
+    pub fn spawn_service_write(
+        self,
+        mac: &str,
+        ports: impl IntoIterator<Item = u16>,
+        future: impl Future<Output = ()> + 'static,
+    ) {
+        let mut ports: Vec<_> = ports.into_iter().collect();
+        ports.sort_unstable();
+        ports.dedup();
+        let mut locks = Vec::with_capacity(ports.len());
+        self.service_write_locks.update_value(|entries| {
+            entries.retain(|_, lock| lock.strong_count() > 0);
+            for port in ports {
+                let entry = entries.entry((mac.to_owned(), port)).or_default();
+                let lock = entry.upgrade().unwrap_or_else(|| {
+                    let lock = Arc::new(futures::lock::Mutex::new(()));
+                    *entry = Arc::downgrade(&lock);
+                    lock
+                });
+                locks.push(lock);
+            }
+        });
+        self.spawn(async move {
+            // Acquire ports in the same order for edits and batch imports.
+            let mut guards = Vec::with_capacity(locks.len());
+            for lock in locks {
+                guards.push(lock.lock_owned().await);
+            }
+            future.await;
+        });
     }
     pub fn save_service_changes(
         self,

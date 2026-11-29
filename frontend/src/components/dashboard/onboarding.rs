@@ -24,10 +24,13 @@ pub fn Registration(state: DashboardState) -> impl IntoView {
         }
         busy.set(true);
         error.set(None);
+        let epoch = state.onboarding_epoch.get_untracked();
         state.spawn(async move {
             match api::change_onboarding(&OnboardingAction::Skip).await {
                 Ok(progress) => {
-                    state.set_onboarding(progress);
+                    if state.onboarding_epoch.get_untracked() == epoch {
+                        state.set_onboarding(progress);
+                    }
                     if busy.try_get_untracked().is_some() {
                         state.registration.set(None);
                     }
@@ -166,6 +169,8 @@ fn MachineIdentity(state: DashboardState) -> impl IntoView {
         busy.set(true);
         error.set(None);
         let previous_mac = original_mac.get_value();
+        state.registration_save_id.update(|id| *id += 1);
+        let save_id = state.registration_save_id.get_untracked();
         state.spawn(async move {
             let existing = state.machines.with_untracked(|ms| {
                 ms.iter()
@@ -196,7 +201,9 @@ fn MachineIdentity(state: DashboardState) -> impl IntoView {
                         })
                         .unwrap_or(current.port_forwards);
                     state.saved(&current.mac, machine.clone(), false);
-                    if original_mac.try_get_value().is_none() {
+                    if original_mac.try_get_value().is_none()
+                        || state.registration_save_id.get_untracked() != save_id
+                    {
                         return Ok(None);
                     }
                     original_mac.set_value(Some(machine.mac.clone()));
@@ -207,7 +214,9 @@ fn MachineIdentity(state: DashboardState) -> impl IntoView {
                         mac: machine.mac.clone(),
                     })
                     .await?;
-                    if state.onboarding_epoch.get_untracked() != epoch {
+                    if state.onboarding_epoch.get_untracked() != epoch
+                        || state.registration_save_id.get_untracked() != save_id
+                    {
                         return Ok(None);
                     }
                     if let Some(pending) = &mut progress.pending_machine
@@ -233,6 +242,9 @@ fn MachineIdentity(state: DashboardState) -> impl IntoView {
                             .any(|machine| machine.mac == saved.machine.mac)
                     });
                     state.saved(&saved.machine.mac, saved.machine.clone(), !exists);
+                    if state.registration_save_id.get_untracked() != save_id {
+                        return Ok(None);
+                    }
                     state.set_onboarding(saved.onboarding);
                     Ok(Some(saved.machine))
                 }

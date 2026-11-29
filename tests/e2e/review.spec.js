@@ -58,6 +58,21 @@ async function mockDashboard(page, overrides = {}) {
   return state;
 }
 
+async function trackReplyHandling(page) {
+  await page.addInitScript(() => {
+    const readBody = Response.prototype.text;
+    Response.prototype.text = async function (...args) {
+      const body = await readBody.apply(this, args);
+      const marker = this.headers.get('x-test-reply');
+      if (marker) {
+        // Let the application process the response before marking it handled.
+        setTimeout(() => { document.documentElement.dataset.testReply = marker; }, 0);
+      }
+      return body;
+    };
+  });
+}
+
 async function nav(page, name) {
   if (!await page.locator('.global-navigation').isVisible()) await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
   await page.locator('.global-navigation').getByRole('button', { name, exact: true }).click();
@@ -350,7 +365,23 @@ test('keeps a newer machine setup when an older completion returns', async ({ pa
 
 
 test('uses the focused section and requires a configured client before shutdown', async ({ page, app }) => {
-  const state = await mockDashboard(page, { setup: 'pending' });
+  const releaseStartup = deferred();
+  let failSetup = true;
+  const state = await mockDashboard(page, {
+    setup: 'pending',
+    async handle({ path, method, send }) {
+      if (path === '/api/onboarding' && method === 'GET') {
+        await releaseStartup.promise;
+        await send({ disposition: 'welcome', pending_machine: null, pending_registered: false });
+        return true;
+      }
+      if (path.endsWith('/shutdown-setup') && failSetup) {
+        failSetup = false;
+        await send({ error: 'Setup unavailable' }, 503);
+        return true;
+      }
+    },
+  });
 
   await page.goto(app.base);
   await nav(page, 'All machines');
@@ -358,10 +389,14 @@ test('uses the focused section and requires a configured client before shutdown'
   await expect(page.locator('.onboarding')).toBeVisible();
   await page.goBack();
   await expect(page.getByRole('heading', { name: 'All services', exact: true })).toBeVisible();
+  releaseStartup.resolve();
+  await expect(page.locator('.dashboard-v2')).toHaveAttribute('data-onboarding-loading', 'false');
   await expect(page.locator('.onboarding')).toHaveCount(0);
 
   await nav(page, 'All machines');
   await page.getByRole('button', { name: 'Open Review NAS', exact: true }).click();
+  await page.getByRole('button', { name: 'Retry client status', exact: true }).click();
+  await expect(page.locator('.machine-power')).toHaveText('Set up client');
   const activity = page.getByRole('link', { name: 'Activity', exact: true });
   const settings = page.getByRole('link', { name: 'Settings', exact: true });
   const services = page.getByRole('link', { name: 'Services', exact: true });
@@ -438,14 +473,15 @@ test('preserves concurrent service edits and applies completion for the same pen
 test('keeps setup completed when an earlier Resume response arrives late', async ({ page, app }) => {
   const resumePending = deferred();
   const releaseResume = deferred();
+  await trackReplyHandling(page);
   const state = await mockDashboard(page, {
     progress: { disposition: 'skipped', pending_machine: machine(), pending_registered: true },
-    async handle({ path, body, send }) {
+    async handle({ route, path, body }) {
       if (path === '/api/onboarding' && body?.action === 'resume') {
         const progress = structuredClone(state.progress);
         resumePending.resolve();
         await releaseResume.promise;
-        await send(progress);
+        await route.fulfill({ headers: { 'x-test-reply': 'resume' }, json: progress });
         return true;
       }
     },
@@ -463,14 +499,58 @@ test('keeps setup completed when an earlier Resume response arrives late', async
   const dashboard = page.locator('.dashboard-v2');
   await expect(dashboard).toHaveAttribute('data-pending-machine', '');
 
-  const resumeReply = page.waitForResponse(response =>
-    response.request().method() === 'PUT'
-    && response.url().endsWith('/api/onboarding')
-    && response.request().postDataJSON().action === 'resume'
-  );
   releaseResume.resolve();
-  await (await resumeReply).finished();
+  await expect(page.locator('html')).toHaveAttribute('data-test-reply', 'resume');
   await expect(page.getByRole('button', { name: 'Done', exact: true })).toBeEnabled();
   await expect(dashboard).toHaveAttribute('data-pending-machine', '');
   await expect(page.locator('.onboarding')).toHaveCount(0);
+});
+
+
+test('waits for a pending deletion before saving a replacement on the same port', async ({ page, app }) => {
+  const deletePending = deferred();
+  const releaseDelete = deferred();
+  let deleteReleased = false;
+  let replacementStartedEarly = false;
+  const state = await mockDashboard(page, {
+    async handle({ path, method, send }) {
+      if (path === `/api/machines/${MAC}/services/32100` && method === 'DELETE') {
+        state.machines[0].port_forwards = [];
+        const saved = structuredClone(state.machines[0]);
+        deletePending.resolve();
+        await releaseDelete.promise;
+        await send(saved);
+        return true;
+      }
+      if (path === `/api/machines/${MAC}/services` && method === 'POST') {
+        replacementStartedEarly = !deleteReleased;
+      }
+      if (path === '/api/test/barrier') {
+        await send({});
+        return true;
+      }
+    },
+  });
+
+  await page.goto(`${app.base}/machines/${MAC}/services`);
+  await page.getByRole('button', { name: 'Edit Review service', exact: true }).click();
+  await page.getByRole('button', { name: 'Remove service', exact: true }).click();
+  await page.getByRole('button', { name: 'Remove service', exact: true }).click();
+  await deletePending.promise;
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('button', { name: 'Add service', exact: true }).click();
+  await page.locator('#service-name').fill('Replacement service');
+  await page.locator('#service-local-port').fill('32100');
+  await page.locator('#service-target-port').fill('8080');
+  await page.getByRole('button', { name: 'Save service', exact: true }).click();
+  await page.evaluate(async () => { await fetch('/api/test/barrier'); });
+  expect(replacementStartedEarly).toBe(false);
+  deleteReleased = true;
+  releaseDelete.resolve();
+
+  await expect(page.getByRole('heading', { name: 'Replacement service', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Review service', exact: true })).toHaveCount(0);
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  expect(replacementStartedEarly).toBe(false);
 });

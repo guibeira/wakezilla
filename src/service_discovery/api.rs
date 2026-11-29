@@ -243,7 +243,11 @@ async fn import(
                     || p.protocol == wakezilla_common::ServiceProtocol::Tcp
                     || result.protocol == wakezilla_common::ServiceProtocol::Tcp)
         }) {
-            if existing.local_port == selection.local_port && existing.name == name {
+            if existing.local_port == selection.local_port
+                && existing.name == name
+                && existing.description == description
+                && existing.description_source == description_source
+            {
                 already_configured += 1;
                 continue;
             }

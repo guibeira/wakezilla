@@ -457,6 +457,26 @@ async fn scan_import_validates_descriptions_and_keeps_an_explicit_clear() {
         "manual"
     );
 
+    let (status, retried) = request(
+        &state,
+        "POST",
+        &import_path,
+        json!({"services": [selection]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_eq!(retried["already_configured"], 1);
+
+    selection["description"] = json!("New notes");
+    let (status, conflict) = request(
+        &state,
+        "POST",
+        &import_path,
+        json!({"services": [selection]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+
     finished(&state, &start(&state, &[server.port], false).await).await;
     let restarted = self::state(&dir);
     *restarted.machines.write().await = web::load_machines_with_config(&state.config).unwrap();

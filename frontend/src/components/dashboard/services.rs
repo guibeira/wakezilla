@@ -198,7 +198,11 @@ pub fn ServicesPage(
                 if generation.try_get_untracked() != Some(current) {
                     break;
                 }
-                match api::get_service_scan(&id).await {
+                let response = api::get_service_scan(&id).await;
+                if generation.try_get_untracked() != Some(current) {
+                    break;
+                }
+                match response {
                     Ok(Some(scan)) => {
                         let active = scan.state.is_active();
                         error.set(None);
@@ -339,41 +343,45 @@ pub fn ServicesPage(
             .iter()
             .map(|service| service.local_port)
             .collect();
-        state.spawn(async move {
-            match api::import_services(
-                &scan.id,
-                &ImportServices {
-                    services: selections,
-                },
-            )
-            .await
-            {
-                Ok(response) => {
-                    let imported = response
-                        .machine
-                        .port_forwards
-                        .into_iter()
-                        .filter(|service| selected_ports.contains(&service.local_port));
-                    state.save_service_changes(&scan.machine_mac, None, imported);
-                    if phase.try_get_untracked().is_some() {
-                        added.set(response.added);
-                        phase.set(Phase::Saved);
-                    } else {
-                        state.notify("Services added to the machine.", false);
+        state.spawn_service_write(
+            &scan.machine_mac.clone(),
+            selected_ports.clone(),
+            async move {
+                match api::import_services(
+                    &scan.id,
+                    &ImportServices {
+                        services: selections,
+                    },
+                )
+                .await
+                {
+                    Ok(response) => {
+                        let imported = response
+                            .machine
+                            .port_forwards
+                            .into_iter()
+                            .filter(|service| selected_ports.contains(&service.local_port));
+                        state.save_service_changes(&scan.machine_mac, None, imported);
+                        if phase.try_get_untracked().is_some() {
+                            added.set(response.added);
+                            phase.set(Phase::Saved);
+                        } else {
+                            state.notify("Services added to the machine.", false);
+                        }
+                    }
+                    Err(message) => {
+                        if error.try_get_untracked().is_some() {
+                            error.set(Some(message));
+                        } else {
+                            state.notify(message, true);
+                        }
                     }
                 }
-                Err(message) => {
-                    if error.try_get_untracked().is_some() {
-                        error.set(Some(message));
-                    } else {
-                        state.notify(message, true);
-                    }
+                if pending.try_get_untracked().is_some() {
+                    pending.set(false);
                 }
-            }
-            if pending.try_get_untracked().is_some() {
-                pending.set(false);
-            }
-        });
+            },
+        );
     });
     let busy = Signal::derive(move || pending.get() || restoring.get());
     view! {

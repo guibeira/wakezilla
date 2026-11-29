@@ -99,30 +99,42 @@ fn MachineDashboard(
             let ready = match &target {
                 Some((mac, _, _)) => api::get_shutdown_setup(mac)
                     .await
-                    .is_ok_and(|setup| client_ready(setup.status)),
-                None => false,
+                    .map(|setup| client_ready(setup.status))
+                    .map_err(|_| ()),
+                None => Ok(false),
             };
             (target, revision, ready)
         }
     });
-    let can_shutdown = move || {
+    let shutdown_readiness = move || {
         let target = shutdown_target.get();
+        if target.is_none() {
+            return Some(Ok(false));
+        }
         let revision = state.shutdown_setup_epoch.get();
         shutdown_setup
             .map(|(loaded_target, loaded_revision, ready)| {
-                *ready && *loaded_target == target && *loaded_revision == revision
+                (*loaded_target == target && *loaded_revision == revision).then_some(*ready)
             })
-            .unwrap_or(false)
+            .flatten()
+    };
+    let power_disabled = move || {
+        power_pending()
+            || (state.status(&mac.get_value()) == MachineStatus::Online
+                && shutdown_readiness().is_none())
     };
     let power_label = move || {
         if power_pending() {
             "Please wait..."
         } else if state.status(&mac.get_value()) != MachineStatus::Online {
             "Wake machine"
-        } else if can_shutdown() {
-            "Shut down"
         } else {
-            "Set up client"
+            match shutdown_readiness() {
+                Some(Ok(true)) => "Shut down",
+                Some(Ok(false)) => "Set up client",
+                Some(Err(())) => "Retry client status",
+                None => "Checking client...",
+            }
         }
     };
     let on_power = move |_| {
@@ -131,12 +143,15 @@ fn MachineDashboard(
         };
         if state.status(&machine.mac) != MachineStatus::Online {
             state.power(machine, true);
-        } else if can_shutdown() {
-            state.dialog.set(Some(DialogView::Shutdown {
-                machine: Box::new(machine),
-            }));
         } else {
-            state.go(route("settings"));
+            match shutdown_readiness() {
+                Some(Ok(true)) => state.dialog.set(Some(DialogView::Shutdown {
+                    machine: Box::new(machine),
+                })),
+                Some(Ok(false)) => state.go(route("settings")),
+                Some(Err(())) => state.shutdown_setup_epoch.update(|epoch| *epoch += 1),
+                None => {}
+            }
         }
     };
 
@@ -239,7 +254,7 @@ fn MachineDashboard(
                     <h1>{machine_name}</h1>
                     <p>{machine_details}</p>
                 </div>
-                <button class="button machine-power" disabled=power_pending on:click=on_power>
+                <button class="button machine-power" disabled=power_disabled on:click=on_power>
                     <Icon name="power" />
                     {power_label}
                 </button>

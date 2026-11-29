@@ -557,7 +557,9 @@ pub fn ServiceEditor(
         let upload = prepared_icon.get_untracked();
         let mac = machine.get_value().mac;
         let expected = original.get_value();
-        state.spawn(async move {
+        let original_port = expected.as_ref().map(|previous| previous.local_port);
+        let ports = original_port.into_iter().chain([local_port]);
+        state.spawn_service_write(&mac.clone(), ports, async move {
             let result = async {
                 if let Some(icon) = upload {
                     service.icon_url = Some(api::upload_service_icon(&icon.bytes).await?);
@@ -567,9 +569,7 @@ pub fn ServiceEditor(
             .await;
             match result {
                 Ok(updated) => {
-                    let removed_port = expected
-                        .map(|previous| previous.local_port)
-                        .filter(|port| *port != local_port);
+                    let removed_port = original_port.filter(|port| *port != local_port);
                     let saved = updated
                         .port_forwards
                         .into_iter()
@@ -601,7 +601,7 @@ pub fn ServiceEditor(
         saving.set(true);
         error.set(None);
         let mac = machine.get_value().mac;
-        state.spawn(async move {
+        state.spawn_service_write(&mac.clone(), [service.local_port], async move {
             match api::delete_service(&mac, &service).await {
                 Ok(_) => {
                     state.save_service_changes(&mac, Some(service.local_port), None);
