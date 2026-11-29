@@ -217,8 +217,11 @@ def main():
             except urllib.error.HTTPError as error:
                 response = error
             data = response.read()
-            if self.path.endswith("/cancel") and response.code == 200:
-                slow_gate.set()
+            if self.path.startswith("/api/service-scans/") and response.code == 200:
+                # Release only after the worker has reached its terminal state.
+                # An accepted Cancelling reply can arrive while probes still run.
+                if json.loads(data).get("state") in ("cancelled", "completed", "failed"):
+                    slow_gate.set()
             self.send_response(response.code)
             self.send_header("Content-Type", response.headers.get("Content-Type", "application/json"))
             self.send_header("Content-Length", str(len(data)))
