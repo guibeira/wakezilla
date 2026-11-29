@@ -730,3 +730,35 @@ fn default_scan_deadline_can_cover_all_filtered_tcp_ports() {
     let waves = 65535u64.div_ceil(config.concurrency as u64);
     assert!(config.max_duration_secs * 1000 > waves * config.connect_timeout_ms + 60_000);
 }
+
+#[tokio::test]
+async fn renamed_pending_machine_can_complete_setup_without_an_intermediate_refresh() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir);
+    registered(&s).await;
+    let renamed_mac = "02:00:00:00:55:02";
+    let mut renamed = draft();
+    renamed["mac"] = json!(renamed_mac);
+    assert_eq!(
+        request(&s, "PUT", &format!("/api/machines/{MAC}"), renamed)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    s.machines.write().await[0].shutdown_auth_verified = true;
+    let (status, progress) = request(
+        &s,
+        "PUT",
+        "/api/onboarding",
+        json!({"action":"complete","mac":renamed_mac}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(progress["disposition"], "completed");
+    assert!(progress["pending_machine"].is_null());
+    assert_eq!(progress["pending_registered"], false);
+    assert_eq!(
+        request(&s, "GET", "/api/onboarding", Value::Null).await.1,
+        progress
+    );
+}

@@ -160,6 +160,8 @@ pub fn MachineDialog(
         }
         completion_pending.set(true);
         completion_error.set(None);
+        let epoch = state.onboarding_epoch.get_untracked();
+        let machine_name = stored.get_untracked().name;
         state.spawn(async move {
             match api::change_onboarding(&wakezilla_common::OnboardingAction::Complete {
                 mac: mac.clone(),
@@ -167,9 +169,15 @@ pub fn MachineDialog(
             .await
             {
                 Ok(progress) => {
-                    state.set_onboarding(progress);
+                    if state.onboarding_epoch.get_untracked() == epoch {
+                        state.set_onboarding(progress);
+                    }
+                    // Verification still completed for this machine, even if another
+                    // setup now owns the instance-wide onboarding progress.
                     if completed_mac.try_get_untracked().is_some() {
                         completed_mac.set(Some(mac));
+                    } else {
+                        state.notify(format!("Client setup completed for {machine_name}."), false);
                     }
                 }
                 Err(message) => {

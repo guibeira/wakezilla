@@ -28,6 +28,11 @@ async function mockDashboard(page, overrides = {}) {
       return send(state.progress);
     }
     if (path === '/api/machines' && method === 'GET') return send(state.machines);
+    if (path === '/api/onboarding/machines' && method === 'POST') {
+      state.machines.push(body);
+      state.progress = { disposition: 'skipped', pending_machine: body, pending_registered: true };
+      return send({ machine: body, onboarding: state.progress });
+    }
     if (path === '/api/interfaces') return send([]);
     if (path === '/api/machines/delete') { state.machines = state.machines.filter(m => m.mac !== body.mac); return send({}); }
     if (path.startsWith('/api/service-icons/')) return send({}, 404);
@@ -265,15 +270,14 @@ test('ignores startup onboarding data after the user skips setup', async ({ page
   }});
   await page.goto(app.base);
   await waiting.promise;
+  await expect(page.locator('.dashboard-v2')).toHaveAttribute('data-onboarding-loading', 'true');
   await nav(page, 'All machines');
   await page.locator('.all-machines .section-heading').getByRole('button', { name: 'Add machine', exact: true }).click();
   await page.getByRole('button', { name: 'Continue later', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'All machines', exact: true })).toBeVisible();
   const response = page.waitForResponse(response => new URL(response.url()).pathname === '/api/onboarding' && response.request().method() === 'GET');
   release.resolve(); await (await response).finished();
-  // Let fetch-body microtasks and the reactive render complete before checking
-  // that the stale response did not replace the dashboard.
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(page.locator('.dashboard-v2')).toHaveAttribute('data-onboarding-loading', 'false');
   await expect(page.getByRole('heading', { name: 'All machines', exact: true })).toBeVisible();
   await expect(page.locator('.onboarding')).toHaveCount(0);
 });
@@ -284,12 +288,17 @@ test('retries completion from machine settings without duplicate requests', asyn
   let attempts = 0;
   const state = await mockDashboard(page, { progress: { disposition: 'skipped', pending_machine: machine(), pending_registered: true }, handle: async ({ path, method, body, send }) => {
     if (path === '/api/onboarding' && method === 'PUT' && body.action === 'complete') {
+      expect(body.mac).toBe('02:AA:BB:CC:DD:02');
       attempts++;
       if (attempts === 1) { await send({ error: 'Retry settings completion' }, 500); return true; }
       pending.resolve(); await release.promise;
     }
   }});
   await page.goto(`${app.base}/machines/${MAC}/settings`);
+  await page.locator('#machine-mac').fill('02:AA:BB:CC:DD:02');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect(page).toHaveURL(/02:AA:BB:CC:DD:02\/settings$/);
+  await expect(page.locator('.dashboard-v2')).toHaveAttribute('data-pending-machine', '02:AA:BB:CC:DD:02');
   await page.locator('.client-setup-summary').getByRole('button', { name: 'Set up client', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Retry setup completion', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Done', exact: true }).click();
@@ -305,4 +314,35 @@ test('retries completion from machine settings without duplicate requests', asyn
   await expect(page.getByRole('heading', { name: 'Client configured', exact: true })).toBeVisible();
   expect(attempts).toBe(2);
   expect(state.calls.filter(call => call.body?.action === 'complete')).toHaveLength(2);
+});
+
+
+test('keeps a newer machine setup when an older completion returns', async ({ page, app }) => {
+  const pending = deferred(), release = deferred();
+  const newerMac = '02:AA:BB:CC:DD:02';
+  const state = await mockDashboard(page, { progress: { disposition: 'skipped', pending_machine: machine(), pending_registered: true }, handle: async ({ path, method, body, send }) => {
+    if (path === '/api/onboarding' && method === 'PUT' && body.action === 'complete' && body.mac === MAC) {
+      pending.resolve(); await release.promise;
+      await send({ disposition: 'completed', pending_machine: null, pending_registered: false }); return true;
+    }
+    if (path.startsWith(`/api/machines/${newerMac}/shutdown-setup`)) {
+      await send({ status: 'pending', unix_command: 'TEST_CLIENT_SETUP', windows_command: 'TEST_CLIENT_SETUP' }); return true;
+    }
+  }});
+  await page.goto(`${app.base}/machines/${MAC}/settings`);
+  await page.locator('.client-setup-summary').getByRole('button', { name: 'Set up client', exact: true }).click();
+  await pending.promise;
+  await nav(page, 'All machines');
+  await page.locator('.all-machines .section-heading').getByRole('button', { name: 'Add machine', exact: true }).click();
+  await page.getByRole('button', { name: 'Add manually', exact: true }).click();
+  await page.locator('#register-name').fill('Newer NAS');
+  await page.locator('#register-ip').fill('127.0.0.1');
+  await page.locator('#register-mac').fill(newerMac);
+  await page.getByRole('button', { name: 'Save and install client', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Install the client on Newer NAS.', exact: true })).toBeVisible();
+  await expect(page.locator('.dashboard-v2')).toHaveAttribute('data-pending-machine', newerMac);
+  release.resolve();
+  await expect(page.locator('.toast')).toHaveText('Client setup completed for Review NAS.');
+  await expect(page.locator('.dashboard-v2')).toHaveAttribute('data-pending-machine', newerMac);
+  expect(state.progress.pending_machine.mac).toBe(newerMac);
 });

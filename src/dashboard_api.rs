@@ -100,19 +100,28 @@ fn load_progress(state: &AppState, machines: &[Machine]) -> Result<OnboardingSta
     }
 }
 
-async fn onboarding(State(state): State<AppState>) -> Result<Json<OnboardingState>, ApiError> {
-    // All configuration writers use this lock, including progress file writes.
-    let machines = state.machines.write().await;
-    let mut progress = load_progress(&state, &machines)?;
+/// Reconcile a stored draft with the current machine database. Returns true
+/// when a removed registered machine was cleared and the repair must be saved.
+fn refresh_pending(progress: &mut OnboardingState, machines: &[Machine]) -> bool {
     if let Some(pending) = &mut progress.pending_machine {
-        if let Some(machine) = machines.iter().find(|m| m.mac == pending.mac) {
+        if let Some(machine) = machines.iter().find(|machine| machine.mac == pending.mac) {
             *pending = web::machine_to_api_machine(machine);
             progress.pending_registered = true;
         } else if progress.pending_registered {
             progress.pending_machine = None;
             progress.pending_registered = false;
-            save_progress(&state, &progress)?;
+            return true;
         }
+    }
+    false
+}
+
+async fn onboarding(State(state): State<AppState>) -> Result<Json<OnboardingState>, ApiError> {
+    // All configuration writers use this lock, including progress file writes.
+    let machines = state.machines.write().await;
+    let mut progress = load_progress(&state, &machines)?;
+    if refresh_pending(&mut progress, &machines) {
+        save_progress(&state, &progress)?;
     }
     Ok(Json(progress))
 }
@@ -123,6 +132,7 @@ async fn change_onboarding(
 ) -> Result<Json<OnboardingState>, ApiError> {
     let machines = state.machines.write().await;
     let mut progress = load_progress(&state, &machines)?;
+    refresh_pending(&mut progress, &machines);
     match action {
         OnboardingAction::Skip => {
             if progress.disposition != OnboardingDisposition::Completed {

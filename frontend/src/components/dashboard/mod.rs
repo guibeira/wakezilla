@@ -152,7 +152,7 @@ pub fn HomePage() -> impl IntoView {
     };
     view! {
         <div class="landscape" aria-hidden="true"></div>
-        <div class="app-shell dashboard-v2" class:setup-active=move||state.registration.get().is_some() on:keydown=move|e:web_sys::KeyboardEvent|{if e.key()=="Escape"{menu.set(false);}}>
+        <div class="app-shell dashboard-v2" data-onboarding-loading=move||onboarding_loading.get().to_string() data-pending-machine=move||state.onboarding.get().and_then(|progress|progress.pending_machine.map(|machine|machine.mac)).unwrap_or_default() class:setup-active=move||state.registration.get().is_some() on:keydown=move|e:web_sys::KeyboardEvent|{if e.key()=="Escape"{menu.set(false);}}>
             <header class="topbar">
                 <a class="brand" href="/" aria-label="Wakezilla home"><img src="/images/wakezilla.png" alt="" width="47" height="40"/><span>"wakezilla"<span class="brand-period">"."</span></span></a>
                 <div class="topbar-actions"><Show when=move||state.registration.get().is_none()><button class="icon-button mobile-menu-toggle" aria-label="Open navigation" aria-expanded=move||menu.get().to_string() on:click=move|_|menu.update(|m|*m= !*m)><Icon name="list"/></button></Show><button class="icon-button" id="theme-toggle" aria-label="Light theme" aria-pressed=move||light.get().to_string() title=move||if light.get(){"Use dark theme"}else{"Use light theme"} on:click=move|_|{light.update(|v|*v= !*v);browser::apply_theme(light.get_untracked());}>{move||view!{<Icon name=if light.get(){"moon"}else{"sun"}/>}}</button></div>

@@ -188,16 +188,39 @@ impl DashboardState {
     }
     pub fn saved(self, original_mac: &str, machine: Machine, creating: bool) {
         self.status_epoch.update(|epoch| *epoch += 1);
+        let pending = self
+            .onboarding
+            .get_untracked()
+            .filter(|progress| {
+                progress
+                    .pending_machine
+                    .as_ref()
+                    .is_some_and(|pending| pending.mac == original_mac)
+            })
+            .map(|mut progress| {
+                progress.pending_machine = Some(machine.clone());
+                progress.pending_registered = true;
+                progress
+            });
+        let mut applied = false;
         self.machines.update(|machines| {
             if creating {
                 machines.insert(0, machine);
+                applied = true;
             } else if let Some(existing) = machines
                 .iter_mut()
                 .find(|existing| existing.mac == original_mac)
             {
                 *existing = machine;
+                applied = true;
             }
         });
+        if applied
+            && let Some(progress) = pending
+            && self.onboarding.get_untracked().as_ref() != Some(&progress)
+        {
+            self.set_onboarding(progress);
+        }
     }
     pub fn power(self, machine: Machine, wake: bool) {
         if self

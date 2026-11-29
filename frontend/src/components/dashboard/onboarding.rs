@@ -50,6 +50,7 @@ pub fn Registration(state: DashboardState) -> impl IntoView {
         error.set(None);
         completion_failed.set(false);
         let submitted_machine = state.draft_machine.get_untracked();
+        let epoch = state.onboarding_epoch.get_untracked();
         state.spawn(async move {
             match api::change_onboarding(&OnboardingAction::Complete {
                 mac: submitted_machine.mac.clone(),
@@ -59,7 +60,9 @@ pub fn Registration(state: DashboardState) -> impl IntoView {
                 Ok(progress) => {
                     completed.set(true);
                     state.draft_machine.set(submitted_machine);
-                    state.set_onboarding(progress);
+                    if state.onboarding_epoch.get_untracked() == epoch {
+                        state.set_onboarding(progress);
+                    }
                     state.registration.set(Some(RegistrationStage::Success));
                 }
                 Err(message) => {
