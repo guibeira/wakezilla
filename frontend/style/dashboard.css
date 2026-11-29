@@ -48,6 +48,14 @@ body:has(.dashboard-v2) .landscape { background: linear-gradient(110deg,rgba(20,
 .app-icon .icon { width: 25px; height: 25px; }
 .service-favicon { width: 28px; height: 28px; object-fit: contain; flex: 0 0 auto; }
 .service-favicon.built-in { padding: 3px; border-radius: 6px; background: #eef4ee; }
+.service-icon-editor .field-label { font-size: 13px; font-weight: 600; }
+.service-icon-controls { display: flex; align-items: center; gap: 16px; min-width: 0; }
+.service-icon-controls > div { min-width: 0; flex: 1; }
+.service-icon-preview { width: 64px; height: 64px; border: 1px solid var(--line); background: var(--input-bg); }
+.service-icon-preview .service-favicon { width: 40px; height: 40px; }
+.service-icon-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.service-icon-actions .button { min-height: 36px; padding: 8px 12px; font-size: 12px; }
+.service-icon-filename { display: block; margin-top: 8px; overflow-wrap: anywhere; }
 .app-icon-film { background: rgba(226,185,91,.14); color: #e7c293; }
 .app-icon-chart { background: rgba(226,143,83,.14); color: #f5b381; }
 .app-icon-globe { background: rgba(185,155,218,.14); color: #c8b0e6; }

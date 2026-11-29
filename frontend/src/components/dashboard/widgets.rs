@@ -35,9 +35,11 @@ pub fn ServiceFavicon(
     src: Option<String>,
     fallback: &'static str,
     known: Option<&'static str>,
+    #[prop(optional_no_strip)] custom: Option<String>,
 ) -> impl IntoView {
-    let mut sources = src
+    let mut sources = custom
         .into_iter()
+        .chain(src)
         .chain(known.map(str::to_owned))
         .collect::<Vec<_>>();
     sources.dedup();

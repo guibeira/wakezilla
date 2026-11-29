@@ -558,6 +558,16 @@ pub(crate) fn validate_machine_config(
     let mut ports = std::collections::HashSet::new();
     for service in &machine.port_forwards {
         if service
+            .icon_url
+            .as_deref()
+            .is_some_and(|url| !wakezilla_common::is_custom_service_icon_url(url))
+        {
+            errors.insert(
+                "port_forwards".into(),
+                vec!["Choose an uploaded service icon or use the automatic icon".into()],
+            );
+        }
+        if service
             .description
             .as_ref()
             .is_some_and(|d| d.chars().count() > wakezilla_common::MAX_SERVICE_DESCRIPTION_CHARS)

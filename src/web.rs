@@ -110,6 +110,8 @@ impl std::fmt::Debug for Machine {
 pub struct PortForward {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default)]
     pub description_source: wakezilla_common::ServiceDescriptionSource,
@@ -158,6 +160,7 @@ pub struct AppState {
 
 pub fn api_port_forward_to_internal(pf: &wakezilla_common::PortForward) -> PortForward {
     PortForward {
+        icon_url: pf.icon_url.clone(),
         name: pf.name.clone().unwrap_or_default(),
         description: pf.description.clone(),
         description_source: pf.description_source,
@@ -171,6 +174,7 @@ pub fn api_port_forward_to_internal(pf: &wakezilla_common::PortForward) -> PortF
 
 pub fn internal_port_forward_to_api(pf: &PortForward) -> wakezilla_common::PortForward {
     wakezilla_common::PortForward {
+        icon_url: pf.icon_url.clone(),
         description: pf.description.clone(),
         description_source: pf.description_source,
         name: if pf.name.trim().is_empty() {

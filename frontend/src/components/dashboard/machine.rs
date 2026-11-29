@@ -70,6 +70,7 @@ impl ServiceDraft {
             .ok_or("Enter a target port between 1 and 65535.")?;
         let name = self.name.get_untracked().trim().to_owned();
         Ok(PortForward {
+            icon_url: self.original.icon_url.clone(),
             protocol: self.protocol.get_untracked(),
             service_kind: self.original.service_kind.clone(),
             name_source: if self.original.name.as_deref().unwrap_or_default() == name {

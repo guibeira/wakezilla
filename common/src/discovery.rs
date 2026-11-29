@@ -40,6 +40,24 @@ pub enum ServiceDescriptionSource {
 }
 
 pub const MAX_SERVICE_DESCRIPTION_CHARS: usize = 1024;
+pub const MAX_SERVICE_ICON_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_SERVICE_ICON_BYTES: usize = 512 * 1024;
+pub const SERVICE_ICON_SIZE: u32 = 256;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UploadedServiceIcon {
+    pub icon_url: String,
+}
+
+pub fn is_custom_service_icon_url(url: &str) -> bool {
+    url.strip_prefix("/api/service-icons/custom-")
+        .is_some_and(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

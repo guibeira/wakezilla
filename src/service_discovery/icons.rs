@@ -1,25 +1,30 @@
-//! Bounded, local favicon cache. The browser never needs to fetch icons from a client.
+//! Local storage for downloaded favicons and user-supplied service icons.
 
 use super::identify::Identification;
+use crate::dashboard_api::ApiError;
 use crate::{config::Config, web::AppState};
 use axum::{
-    extract::{Path, State},
+    body::Bytes,
+    extract::{rejection::BytesRejection, DefaultBodyLimit, Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
-    Router,
+    routing::{get, post},
+    Json, Router,
 };
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    io::Write,
+    io::{Cursor, Write},
     net::Ipv4Addr,
     path::{Path as FsPath, PathBuf},
     time::Duration,
 };
-use wakezilla_common::{service_favicon_url, ServiceProtocol};
+use wakezilla_common::{
+    is_custom_service_icon_url, service_favicon_url, ServiceProtocol, UploadedServiceIcon,
+    MAX_SERVICE_ICON_BYTES, SERVICE_ICON_SIZE,
+};
 
 pub(crate) const MAX_ICON_BYTES: usize = 64 * 1024;
 
@@ -28,10 +33,18 @@ pub(crate) fn directory(config: &Config) -> PathBuf {
 }
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/service-icons/:id", get(serve))
+    Router::new()
+        .route("/api/service-icons/:id", get(serve))
+        .route(
+            "/api/service-icons",
+            post(upload).layer(DefaultBodyLimit::max(MAX_SERVICE_ICON_BYTES)),
+        )
 }
 
 fn valid_key(key: &str) -> bool {
+    if is_custom_service_icon_url(&format!("/api/service-icons/{key}")) {
+        return true;
+    }
     let parts = key.split('-').collect::<Vec<_>>();
     let [scheme, ip, port] = parts.as_slice() else {
         return false;
@@ -96,16 +109,78 @@ fn read(directory: &FsPath, key: &str) -> Option<(Vec<u8>, &'static str)> {
     }
     let path = directory.join(format!("{key}.icon"));
     let length = std::fs::metadata(&path).ok()?.len();
-    if length == 0 || length > MAX_ICON_BYTES as u64 {
+    let custom = key.starts_with("custom-");
+    let max_bytes = if custom {
+        MAX_SERVICE_ICON_BYTES
+    } else {
+        MAX_ICON_BYTES
+    };
+    if length == 0 || length > max_bytes as u64 {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
     let mime = content_type(&bytes)?;
+    if custom && mime != "image/png" {
+        return None;
+    }
     Some((bytes, mime))
 }
 
 fn save(directory: &FsPath, key: &str, bytes: &[u8]) -> std::io::Result<()> {
     save_file(directory, &format!("{key}.icon"), bytes)
+}
+
+fn validate_upload(bytes: &[u8]) -> Result<(), ApiError> {
+    let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "Choose a valid PNG service icon.");
+    let mut decoder = png::Decoder::new_with_limits(
+        Cursor::new(bytes),
+        png::Limits {
+            bytes: 2 * 1024 * 1024,
+        },
+    );
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let mut reader = decoder.read_info().map_err(|_| invalid())?;
+    let info = reader.info();
+    if !(1..=SERVICE_ICON_SIZE).contains(&info.width)
+        || !(1..=SERVICE_ICON_SIZE).contains(&info.height)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Service icons must be 256 by 256 pixels or smaller.",
+        ));
+    }
+    let size = reader
+        .output_buffer_size()
+        .filter(|size| *size <= MAX_SERVICE_ICON_BYTES)
+        .ok_or_else(invalid)?;
+    reader
+        .next_frame(&mut vec![0; size])
+        .map_err(|_| invalid())?;
+    reader.finish().map_err(|_| invalid())?;
+    Ok(())
+}
+
+async fn upload(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<(StatusCode, Json<UploadedServiceIcon>), ApiError> {
+    let bytes = body.map_err(|error| {
+        ApiError::new(
+            error.status(),
+            "The service icon must be 512 KB or smaller.",
+        )
+    })?;
+    let directory = directory(&state.config);
+    let icon_url = tokio::task::spawn_blocking(move || {
+        validate_upload(&bytes)?;
+        let key = format!("custom-{:x}", Sha256::digest(&bytes));
+        save(&directory, &key, &bytes).map_err(ApiError::storage)?;
+        Ok::<_, ApiError>(format!("/api/service-icons/{key}"))
+    })
+    .await
+    .map_err(ApiError::storage)??;
+    Ok((StatusCode::CREATED, Json(UploadedServiceIcon { icon_url })))
 }
 
 fn save_file(directory: &FsPath, name: &str, bytes: &[u8]) -> std::io::Result<()> {
@@ -256,7 +331,14 @@ async fn serve(
     let etag = format!("\"{:x}\"", Sha256::digest(&bytes));
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if key.starts_with("custom-") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        }),
+    );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

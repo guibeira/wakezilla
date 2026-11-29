@@ -76,6 +76,216 @@ async fn free_port() -> u16 {
         .port()
 }
 
+fn icon_png(width: u32, height: u32, color: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&vec![color; width as usize * height as usize * 4])
+            .unwrap();
+    }
+    bytes
+}
+
+async fn upload_icon(s: &AppState, bytes: Vec<u8>) -> (StatusCode, Value) {
+    let response = api_routes(s.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/service-icons")
+                .header("content-type", "image/png")
+                .body(Body::from(bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn custom_icon_survives_restart_and_service_port_changes() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir);
+    registered(&s).await;
+    let png = icon_png(48, 32, 200);
+    let (status, uploaded) = upload_icon(&s, png.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let icon_url = uploaded["icon_url"].as_str().unwrap();
+    assert!(wakezilla_common::is_custom_service_icon_url(icon_url));
+    assert_eq!(upload_icon(&s, png.clone()).await.1, uploaded);
+    let service = json!({"name":"My shell","local_port":free_port().await,"target_port":22,"protocol":"tcp","icon_url":icon_url});
+    let (status, saved) = request(&s, "POST", &services(), service).await;
+    assert_eq!(status, StatusCode::OK);
+    let expected = saved["port_forwards"][0].clone();
+    let mut changed = expected.clone();
+    changed["name"] = json!("Renamed shell");
+    changed["local_port"] = json!(free_port().await);
+    changed["target_port"] = json!(2222);
+    let (status, saved) = request(
+        &s,
+        "PUT",
+        &format!("{}/{}", services(), expected["local_port"]),
+        json!({"expected":expected,"service":changed}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["port_forwards"][0]["icon_url"], icon_url);
+    let restarted = state(&dir);
+    *restarted.machines.write().await = web::load_machines_with_config(&s.config).unwrap();
+    let response = api_routes(restarted.clone())
+        .oneshot(
+            Request::builder()
+                .uri(icon_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(
+        response.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    let etag = response.headers()["etag"].clone();
+    assert_eq!(
+        to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap()
+            .as_ref(),
+        png
+    );
+    let response = api_routes(restarted.clone())
+        .oneshot(
+            Request::builder()
+                .uri(icon_url)
+                .header("if-none-match", etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        restarted.machines.read().await[0].port_forwards[0]
+            .icon_url
+            .as_deref(),
+        Some(icon_url)
+    );
+}
+
+#[tokio::test]
+async fn editing_can_replace_an_icon_and_restore_automatic_selection() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir);
+    registered(&s).await;
+    let first = upload_icon(&s, icon_png(32, 32, 150)).await.1;
+    let second = upload_icon(&s, icon_png(64, 32, 100)).await.1;
+    let port = free_port().await;
+    let (_, mut saved) = request(
+        &s,
+        "POST",
+        &services(),
+        json!({"name":"SSH","local_port":port,"target_port":22,"icon_url":first["icon_url"]}),
+    )
+    .await;
+    for replacement in [second["icon_url"].clone(), Value::Null] {
+        let expected = saved["port_forwards"][0].clone();
+        let mut service = expected.clone();
+        service["icon_url"] = replacement.clone();
+        let (status, updated) = request(
+            &s,
+            "PUT",
+            &format!("{}/{port}", services()),
+            json!({"expected":expected,"service":service}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["port_forwards"][0]["icon_url"], replacement);
+        saved = updated;
+    }
+    assert!(
+        web::load_machines_with_config(&s.config).unwrap()[0].port_forwards[0]
+            .icon_url
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn icon_upload_rejects_invalid_or_truncated_images_without_writing_files() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir);
+    let valid = icon_png(32, 32, 200);
+    for bytes in [
+        vec![],
+        b"<svg onload='alert(1)'/>".to_vec(),
+        valid[..30].to_vec(),
+        b"not a PNG".to_vec(),
+    ] {
+        assert_eq!(upload_icon(&s, bytes).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert!(!dir.path().join("machines.service-icons").exists());
+}
+
+#[tokio::test]
+async fn icon_upload_enforces_body_and_decoded_image_limits() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir);
+    assert_eq!(
+        upload_icon(&s, vec![0; wakezilla_common::MAX_SERVICE_ICON_BYTES + 1])
+            .await
+            .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        upload_icon(&s, icon_png(257, 32, 200)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(!dir.path().join("machines.service-icons").exists());
+}
+
+#[tokio::test]
+async fn icon_upload_reports_storage_failures_and_can_be_retried() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir);
+    let cache = dir.path().join("machines.service-icons");
+    std::fs::write(&cache, b"occupied").unwrap();
+    let png = icon_png(32, 32, 200);
+    assert_eq!(
+        upload_icon(&s, png.clone()).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(std::fs::read(&cache).unwrap(), b"occupied");
+    std::fs::remove_file(cache).unwrap();
+    assert_eq!(upload_icon(&s, png).await.0, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn service_icons_must_reference_canonical_uploaded_images() {
+    let dir = TempDir::new().unwrap();
+    let s = state(&dir);
+    registered(&s).await;
+    for icon_url in [
+        "https://example.com/icon.png",
+        "data:image/png;base64,AAAA",
+        "/api/service-icons/custom-../config",
+        "/api/service-icons/custom-ABC",
+    ] {
+        let service = json!({"name":"Shell","local_port":free_port().await,"target_port":22,"icon_url":icon_url});
+        assert_eq!(
+            request(&s, "POST", &services(), service).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(s.machines.read().await[0].port_forwards.is_empty());
+}
+
 #[tokio::test]
 async fn skip_survives_restart_and_zero_machines() {
     let dir = TempDir::new().unwrap();

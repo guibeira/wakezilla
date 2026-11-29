@@ -7,6 +7,20 @@ use serde_json::Value;
 
 const API_BASE: &str = "/api";
 
+pub async fn upload_service_icon(bytes: &[u8]) -> Result<String, String> {
+    let icon: wakezilla_common::UploadedServiceIcon = decode_response(
+        Request::post("/api/service-icons")
+            .header("content-type", "image/png")
+            .body(js_sys::Uint8Array::from(bytes))
+            .map_err(|error| error.to_string())?
+            .send()
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+    .await?;
+    Ok(icon.icon_url)
+}
+
 pub async fn get_onboarding() -> Result<wakezilla_common::OnboardingState, String> {
     decode_response(
         Request::get("/api/onboarding")

@@ -263,6 +263,7 @@ async fn import(
             )
         })?;
         let forward = web::PortForward {
+            icon_url: None,
             name: name.into(),
             description: result.page_description.clone(),
             description_source: wakezilla_common::ServiceDescriptionSource::Detected,

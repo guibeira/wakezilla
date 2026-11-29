@@ -25,10 +25,10 @@ impl ApiError {
     pub(crate) fn into_parts(self) -> (StatusCode, Json<serde_json::Value>) {
         (self.0, Json(serde_json::json!({"error":self.1})))
     }
-    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
         Self(status, message.into())
     }
-    fn storage(error: impl std::fmt::Display) -> Self {
+    pub(crate) fn storage(error: impl std::fmt::Display) -> Self {
         tracing::error!(%error, "Dashboard persistence failed");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -319,6 +319,16 @@ pub(crate) fn replace_machine(
 }
 
 fn validate_service(service: &ApiService) -> Result<(), ApiError> {
+    if service
+        .icon_url
+        .as_deref()
+        .is_some_and(|url| !wakezilla_common::is_custom_service_icon_url(url))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Choose an uploaded service icon or use the automatic icon.",
+        ));
+    }
     if service
         .description
         .as_ref()

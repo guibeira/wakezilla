@@ -115,7 +115,7 @@ pub fn ServiceCard(
     let proxy = access_url(&service.get_value(), &host, false);
     let direct = access_url(&service.get_value(), &machine.get_value().ip, true);
     view! {<article class="glass service-card" data-service-port=service.get_value().local_port>
-        <div class="service-card-heading"><span class=format!("app-icon app-icon-{icon}")><ServiceFavicon src=wakezilla_common::service_favicon_url(&machine.get_value().ip,service.get_value().protocol,service.get_value().target_port) fallback=icon known=wakezilla_common::known_service_icon(service.get_value().service_kind.as_deref(),service.get_value().target_port)/></span><div><h3>{name(&service.get_value())}</h3><ServiceDescription text=service.get_value().description/></div><button class="icon-button" aria-label=format!("Edit {}",name(&service.get_value())) title="Edit service" on:click=move|_|state.edit_service(machine.get_value(),Some(service.get_value()))><Icon name="more"/></button></div>
+        <div class="service-card-heading"><span class=format!("app-icon app-icon-{icon}")><ServiceFavicon custom=service.get_value().icon_url src=wakezilla_common::service_favicon_url(&machine.get_value().ip,service.get_value().protocol,service.get_value().target_port) fallback=icon known=wakezilla_common::known_service_icon(service.get_value().service_kind.as_deref(),service.get_value().target_port)/></span><div><h3>{name(&service.get_value())}</h3><ServiceDescription text=service.get_value().description/></div><button class="icon-button" aria-label=format!("Edit {}",name(&service.get_value())) title="Edit service" on:click=move|_|state.edit_service(machine.get_value(),Some(service.get_value()))><Icon name="more"/></button></div>
         <Show when=move||show_machine><p class="small-label source-label">"MACHINE"</p>
         <button class="service-source" aria-label=format!("Open machine {}",machine.get_value().name) on:click=move|_|state.open(machine.get_value(),false)><MachineGlyph state mac=machine.get_value().mac/><strong>{machine.get_value().name}</strong><Icon name="chevron"/></button></Show>
         <ServiceAccess state address=proxy web direct=false service_name=name(&service.get_value())/>
@@ -214,6 +214,10 @@ pub fn ServiceEditor(
     let machine = StoredValue::new(machine);
     let original = StoredValue::new(original);
     let initial = original.get_value().unwrap_or_default();
+    let icon_url = RwSignal::new(initial.icon_url.clone());
+    let prepared_icon = RwSignal::new(None::<browser::PreparedServiceIcon>);
+    let preparing = RwSignal::new(false);
+    let file_input = NodeRef::<leptos::html::Input>::new();
     let name = RwSignal::new(initial.name.unwrap_or_default());
     let description = RwSignal::new(initial.description.unwrap_or_default());
     let local = RwSignal::new(if initial.local_port == 0 {
@@ -230,9 +234,29 @@ pub fn ServiceEditor(
     let saving = RwSignal::new(false);
     let error = RwSignal::new(None);
     let deleting = RwSignal::new(false);
+    let choose_icon = move |event| {
+        let input = event_target::<web_sys::HtmlInputElement>(&event);
+        let Some(file) = input.files().and_then(|files| files.get(0)) else {
+            return;
+        };
+        input.set_value("");
+        preparing.set(true);
+        error.set(None);
+        state.spawn(async move {
+            let result = browser::prepare_icon(&file).await;
+            if preparing.try_get_untracked().is_none() {
+                return;
+            }
+            match result {
+                Ok(icon) => prepared_icon.set(Some(icon)),
+                Err(message) => error.set(Some(message)),
+            }
+            preparing.set(false);
+        });
+    };
     let save = move |event: web_sys::SubmitEvent| {
         event.prevent_default();
-        if saving.get_untracked() {
+        if saving.get_untracked() || preparing.get_untracked() {
             return;
         }
         let ports = local
@@ -250,8 +274,9 @@ pub fn ServiceEditor(
             error.set(Some("Enter a service name.".into()));
             return;
         }
-        let service = PortForward {
+        let mut service = PortForward {
             name: Some(label),
+            icon_url: icon_url.get_untracked(),
             description: Some(description.get_untracked().trim().to_owned())
                 .filter(|d| !d.is_empty()),
             local_port,
@@ -261,17 +286,23 @@ pub fn ServiceEditor(
         };
         saving.set(true);
         error.set(None);
+        let upload = prepared_icon.get_untracked();
+        let mac = machine.get_value().mac;
+        let expected = original.get_value();
         state.spawn(async move {
-            match api::save_service(
-                &machine.get_value().mac,
-                original.get_value().as_ref(),
-                &service,
-            )
-            .await
-            {
+            let result = async {
+                if let Some(icon) = upload {
+                    service.icon_url = Some(api::upload_service_icon(&icon.bytes).await?);
+                }
+                api::save_service(&mac, expected.as_ref(), &service).await
+            }
+            .await;
+            match result {
                 Ok(updated) => {
-                    state.saved(&machine.get_value().mac, updated, false);
-                    state.dialog.set(None);
+                    state.saved(&mac, updated, false);
+                    if saving.try_get_untracked().is_some() {
+                        state.dialog.set(None);
+                    }
                     state.notify("Service saved.", false);
                 }
                 Err(message) => {
@@ -294,11 +325,14 @@ pub fn ServiceEditor(
         };
         saving.set(true);
         error.set(None);
+        let mac = machine.get_value().mac;
         state.spawn(async move {
-            match api::delete_service(&machine.get_value().mac, &service).await {
+            match api::delete_service(&mac, &service).await {
                 Ok(updated) => {
-                    state.saved(&machine.get_value().mac, updated, false);
-                    state.dialog.set(None);
+                    state.saved(&mac, updated, false);
+                    if saving.try_get_untracked().is_some() {
+                        state.dialog.set(None);
+                    }
                     state.notify("Service removed.", false);
                 }
                 Err(message) => {
@@ -315,11 +349,26 @@ pub fn ServiceEditor(
     view! {<ModalHeader state title=Signal::derive(move||if original.get_value().is_some(){"Edit service".into()}else{"Add service".into()}) subtitle="Update your service details." eyebrow="SERVICE"/>
         <p class="editor-origin">{format!("{} · {}",machine.get_value().name,machine.get_value().ip)}</p>
         <form on:submit=save><fieldset disabled=move||saving.get()><div class="field"><label for="service-name">"Service name"</label><input id="service-name" required maxlength="80" prop:value=move||name.get() on:input=move|e|name.set(event_target_value(&e))/></div>
+            <div class="field service-icon-editor"><span class="field-label">"Service icon"</span><div class="service-icon-controls">
+                <span class="app-icon service-icon-preview" role="img" aria-label="Service icon preview">{move||{
+                    let mut service=original.get_value().unwrap_or_default();
+                    service.name=Some(name.get());
+                    service.protocol=protocol.get();
+                    service.target_port=target.get().parse().unwrap_or(0);
+                    let custom=prepared_icon.with(|icon|icon.as_ref().map(|icon|icon.preview.clone())).or_else(||icon_url.get());
+                    let (fallback,_)=appearance(&service);
+                    view!{<ServiceFavicon custom src=wakezilla_common::service_favicon_url(&machine.get_value().ip,service.protocol,service.target_port) fallback known=wakezilla_common::known_service_icon(service.service_kind.as_deref(),service.target_port)/>}
+                }}</span>
+                <div><div class="service-icon-actions"><input node_ref=file_input id="service-icon-upload" type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml,image/gif,image/x-icon,image/vnd.microsoft.icon,.ico" aria-label="Upload service icon" hidden on:change=choose_icon/>
+                    <button type="button" class="button" disabled=move||preparing.get() on:click=move|_|{if let Some(input)=file_input.get(){input.click();}}>"Upload icon"</button>
+                    <Show when=move||prepared_icon.with(|icon|icon.is_some())||icon_url.get().is_some()><button type="button" class="button" disabled=move||preparing.get() on:click=move|_|{prepared_icon.set(None);icon_url.set(None);error.set(None);}>"Use automatic icon"</button></Show>
+                </div><small class="service-icon-filename" aria-live="polite">{move||if preparing.get(){"Preparing image...".into()}else{prepared_icon.with(|icon|icon.as_ref().map(|icon|icon.filename.clone())).unwrap_or_else(||if icon_url.get().is_some(){"Custom icon".into()}else{"Automatic icon".into()})}}</small></div>
+            </div><small>"PNG, JPG, WebP, SVG, GIF or ICO. Up to 2 MB. Large images are resized."</small></div>
             <div class="field"><label for="service-description">"Description (optional)"</label><textarea id="service-description" rows="3" maxlength="1024" prop:value=move||description.get() on:input=move|e|description.set(event_target_value(&e))/><small>{move||if protocol.get()==ServiceProtocol::Tcp {"Add a description for this TCP service."} else {"From the site. You can edit this text."}}</small></div>
             <div class="field"><label for="service-local-port">"Local port"</label><input id="service-local-port" type="number" required min="1" max="65535" prop:value=move||local.get() on:input=move|e|local.set(event_target_value(&e))/><small>"The port used to open the service through Wakezilla."</small></div>
             <div class="field"><label for="service-target-port">"Target port"</label><input id="service-target-port" type="number" required min="1" max="65535" prop:value=move||target.get() on:input=move|e|target.set(event_target_value(&e))/><small>{format!("Target: {}",machine.get_value().ip)}</small></div>
             <div class="field"><label for="service-protocol">"Protocol"</label><select id="service-protocol" prop:value=move||protocol.get().scheme() on:change=move|e|protocol.set(match event_target_value(&e).as_str(){"https"=>ServiceProtocol::Https,"tcp"=>ServiceProtocol::Tcp,_=>ServiceProtocol::Http})><option value="http">"HTTP"</option><option value="https">"HTTPS"</option><option value="tcp">"TCP"</option></select></div><p class="services-empty">"The service stays on the same machine."</p>
-        </fieldset><ErrorMessage message=error.into()/><div class="modal-actions"><button type="button" class="button" disabled=move||saving.get() on:click=move|_|state.dialog.set(None)>"Cancel"</button><button class="button button-primary" disabled=move||saving.get()>{move||if saving.get(){"Saving..."}else{"Save service"}}</button></div></form>
+        </fieldset><ErrorMessage message=error.into()/><div class="modal-actions"><button type="button" class="button" disabled=move||saving.get() on:click=move|_|state.dialog.set(None)>"Cancel"</button><button class="button button-primary" disabled=move||saving.get()||preparing.get()>{move||if saving.get(){"Saving..."}else{"Save service"}}</button></div></form>
         <Show when=move||original.get_value().is_some()><div class="service-delete"><Show when=move||deleting.get() fallback=move||view!{<button class="button button-danger" disabled=move||saving.get() on:click=move|_|deleting.set(true)>"Remove service"</button>}><p>"Remove this service and its port forwarding? The service on the machine will keep running."</p><div class="modal-actions"><button class="button" disabled=move||saving.get() on:click=move|_|deleting.set(false)>"Keep service"</button><button class="button button-danger" disabled=move||saving.get() on:click=remove>"Remove service"</button></div></Show></div></Show>
     }
 }

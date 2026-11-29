@@ -42,6 +42,8 @@ pub struct PortForward {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     #[serde(default)]
     pub description_source: ServiceDescriptionSource,
     pub local_port: u16,
