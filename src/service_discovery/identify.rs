@@ -41,7 +41,7 @@ impl Identification {
     }
 }
 
-pub(crate) fn identify(body: &[u8], server: Option<&str>, plex_header: bool) -> Identification {
+pub(crate) fn identify(body: &[u8]) -> Identification {
     let body = String::from_utf8_lossy(body);
     let document = Html::parse_document(&body);
     let title = document
@@ -146,16 +146,6 @@ pub(crate) fn identify(body: &[u8], server: Option<&str>, plex_header: bool) -> 
             "home_assistant",
             "Home Assistant page title or interface element",
         ))
-    } else if title_is("plex")
-        || title_is("plex web")
-        || plex_header
-        || server.is_some_and(|s| s.eq_ignore_ascii_case("Plex Media Server"))
-    {
-        Some((
-            "Plex",
-            "plex",
-            "Plex page title or specific response header",
-        ))
     } else {
         None
     };
@@ -195,21 +185,21 @@ mod tests {
     #[test]
     fn port_suggestions_do_not_override_page_or_product_identity() {
         for (port, name) in [(22, "SSH"), (11434, "Ollama")] {
-            let mut result = identify(b"", None, false);
+            let mut result = identify(b"");
             result.suggest_known_port(port);
             assert_eq!(result.name.as_deref(), Some(name));
             assert!(
                 result.kind.is_none(),
                 "A port suggestion is not product evidence"
             );
-            let mut titled = identify(b"<title>My service</title>", None, false);
+            let mut titled = identify(b"<title>My service</title>");
             titled.suggest_known_port(port);
             assert_eq!(titled.name.as_deref(), Some("My service"));
-            let mut recognized = identify(b"<home-assistant></home-assistant>", None, false);
+            let mut recognized = identify(b"<home-assistant></home-assistant>");
             recognized.suggest_known_port(port);
             assert_eq!(recognized.name.as_deref(), Some("Home Assistant"));
         }
-        let mut unknown = identify(b"", None, false);
+        let mut unknown = identify(b"");
         unknown.suggest_known_port(12345);
         assert!(unknown.name.is_none());
     }
@@ -221,41 +211,32 @@ mod tests {
             ("<script>window.grafanaBootData = {};</script>", "grafana"),
             ("<html ng-app=\"portainer\">", "portainer"),
             ("<home-assistant></home-assistant>", "home_assistant"),
-            ("<title>Plex Web</title>", "plex"),
         ] {
-            let result = identify(html.as_bytes(), None, false);
+            let result = identify(html.as_bytes());
             assert_eq!(result.kind.as_deref(), Some(expected));
             assert!(!result.evidence.is_empty());
         }
     }
 
     #[test]
-    fn generic_servers_and_articles_are_not_product_evidence() {
-        let result = identify(
-            b"<title>How to install Grafana</title><p>Jellyfin and Plex</p>",
-            Some("nginx"),
-            false,
-        );
+    fn articles_are_not_product_evidence() {
+        let result = identify(b"<title>How to install Grafana</title><p>Jellyfin and Plex</p>");
         assert!(result.kind.is_none());
     }
 
     #[test]
     fn page_titles_take_priority_and_decode_html_entities() {
-        let result=identify(br#"<!-- <title>Wrong</title> --><title> My &amp; Grafana &#x1F4CA; &#169; </title><script>window.grafanaBootData = {};</script>"#,None,false);
+        let result=identify(br#"<!-- <title>Wrong</title> --><title> My &amp; Grafana &#x1F4CA; &#169; </title><script>window.grafanaBootData = {};</script>"#);
         assert_eq!(result.name.as_deref(), Some("My & Grafana 📊 ©"));
         assert_eq!(result.kind.as_deref(), Some("grafana"));
     }
 
     #[test]
     fn product_names_are_a_fallback_when_the_title_is_empty() {
-        let result = identify(
-            b"<title> \n </title><script>window.grafanaBootData={};</script>",
-            None,
-            false,
-        );
+        let result = identify(b"<title> \n </title><script>window.grafanaBootData={};</script>");
         assert_eq!(result.name.as_deref(), Some("Grafana"));
         let long = format!("<title>{}</title>", "é".repeat(200));
-        let result = identify(long.as_bytes(), None, false);
+        let result = identify(long.as_bytes());
         assert_eq!(result.name.unwrap().chars().count(), 80);
         assert_eq!(result.title.unwrap().chars().count(), 160);
     }
@@ -266,7 +247,7 @@ mod tests {
             "{}<link rel=icon href=primary.png>",
             "<link rel=apple-touch-icon href=touch.png>".repeat(20)
         );
-        let result = identify(html.as_bytes(), None, false);
+        let result = identify(html.as_bytes());
         assert_eq!(
             result.icons.first().map(String::as_str),
             Some("primary.png")
@@ -276,17 +257,14 @@ mod tests {
 
     #[test]
     fn quoted_bootstrap_code_is_not_product_identity() {
-        let result = identify(
-            b"<title>Documentation</title><pre>window.grafanaBootData = {};</pre>",
-            None,
-            false,
-        );
+        let result =
+            identify(b"<title>Documentation</title><pre>window.grafanaBootData = {};</pre>");
         assert!(result.kind.is_none());
     }
 
     #[test]
     fn favicon_links_accept_html_attribute_variants_and_base_paths() {
-        let result=identify(br#"<base href='/ui/'><link href='touch.png' rel='apple-touch-icon'><LINK HREF="icon.svg?v=1&amp;x=2" REL="SHORTCUT ICON"><link rel=stylesheet href=ignore.css>"#,None,false);
+        let result=identify(br#"<base href='/ui/'><link href='touch.png' rel='apple-touch-icon'><LINK HREF="icon.svg?v=1&amp;x=2" REL="SHORTCUT ICON"><link rel=stylesheet href=ignore.css>"#);
         assert_eq!(result.base.as_deref(), Some("/ui/"));
         assert_eq!(result.icons, vec!["icon.svg?v=1&x=2", "touch.png"]);
     }
@@ -296,18 +274,16 @@ mod tests {
         let result = identify(
             br#"<META CONTENT=' Metrics &amp; logs &#169;  for
  your home ' NAME='DESCRIPTION'><meta name=og:description content='Ignore'>"#,
-            None,
-            false,
         );
         assert_eq!(
             result.description.as_deref(),
             Some("Metrics & logs © for your home")
         );
-        let empty = identify(b"<meta name=description content='  '><meta property='og:description' content='Not requested'>", None, false);
+        let empty = identify(b"<meta name=description content='  '><meta property='og:description' content='Not requested'>");
         assert!(empty.description.is_none());
         let long = format!("<meta name=description content='{}'>", "é".repeat(1100));
         assert_eq!(
-            identify(long.as_bytes(), None, false)
+            identify(long.as_bytes())
                 .description
                 .unwrap()
                 .chars()

@@ -637,6 +637,30 @@ async fn body_limit_is_enforced_during_reading() {
 }
 
 #[tokio::test]
+async fn plex_uses_page_metadata_without_product_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(&dir);
+    let server = fixture(
+        200,
+        "<title>Plex Web</title><meta name='description' content='My media library'>",
+        "Server: Plex Media Server\r\nX-Plex-Protocol: 1.0\r\n",
+        Duration::ZERO,
+        false,
+    )
+    .await;
+
+    let scan = finished(&state, &start(&state, &[server.port], false).await).await;
+    let service = &scan.results[0];
+    assert_eq!(service.suggested_name.as_deref(), Some("Plex Web"));
+    assert_eq!(
+        service.page_description.as_deref(),
+        Some("My media library")
+    );
+    assert_eq!(service.server.as_deref(), Some("Plex Media Server"));
+    assert!(service.service_kind.is_none());
+}
+
+#[tokio::test]
 async fn cancellation_preserves_partial_results_and_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let state = state(&dir);

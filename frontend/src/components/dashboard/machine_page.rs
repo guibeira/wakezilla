@@ -3,7 +3,7 @@ use super::{
     history::HistoryPanel,
     machine::MachineDialog,
     state::{DashboardRoute, DashboardState, DialogView, MachineStatus},
-    widgets::Icon,
+    widgets::{Icon, MACHINE_TYPES},
 };
 use crate::models::Machine;
 use leptos::prelude::*;
@@ -19,27 +19,205 @@ pub fn MachinePage(state: DashboardState, mac: String, tab: String) -> impl Into
                 .cloned()
         })
     });
-    view! {<Show when=move||current.get().is_some() fallback=move||view!{<div class="glass empty-state"><h1>"Machine not found"</h1><p>"It may have been removed from the dashboard."</p><button class="button" on:click=move|_|state.go(DashboardRoute::Machines)>"All machines"</button></div>}>
-            {move||current.get_untracked().map(|machine|{
-                let mac=StoredValue::new(machine.mac.clone());
-                let machine=StoredValue::new(machine);
-                view!{<section class="machine-dashboard"><nav class="breadcrumbs" aria-label="Breadcrumb"><button on:click=move|_|state.go(DashboardRoute::Machines)><Icon name="arrow"/>"Machines"</button><Icon name="chevron"/><span>{move||current.get().map(|m|m.name).unwrap_or_default()}</span></nav>
-                    <header class="machine-page-header"><MachineGlyph state mac=machine.get_value().mac large=true/><div><h1>{move||current.get().map(|m|m.name).unwrap_or_default()}</h1><p>{move||current.get().map(|m|format!("{} · {}",super::widgets::MACHINE_TYPES.iter().find(|(t,_,_)|*t==m.machine_type).map(|(_,_,l)|*l).unwrap_or("Machine"),m.ip)).unwrap_or_default()}</p></div>
-                        <button class="button machine-power" disabled=move||state.pending.with(|p|p.contains_key(&mac.get_value())) on:click=move|_|{if let Some(machine)=current.get_untracked(){if state.status(&machine.mac)==MachineStatus::Online{if machine.can_be_turned_off{state.dialog.set(Some(DialogView::Shutdown {machine:Box::new(machine)}));}else{state.go(DashboardRoute::Machine{mac:machine.mac,tab:"settings".into()});}}else{state.power(machine,true);}}}><Icon name="power"/>{move||if state.pending.with(|p|p.contains_key(&mac.get_value())){"Please wait..."}else if state.status(&mac.get_value())==MachineStatus::Online{if current.get().is_some_and(|m|m.can_be_turned_off){"Shut down"}else{"Set up client"}}else{"Wake machine"}}</button>
-                    </header>
-                    <nav class="machine-page-tabs" aria-label="Machine sections" on:keydown=move|e:web_sys::KeyboardEvent|{
-        let tabs=["services","activity","settings"];let position=tabs.iter().position(|t|*t==tab.get_value()).unwrap_or(0);
-        let next=match e.key().as_str(){"ArrowRight"=>(position+1)%3,"ArrowLeft"=>(position+2)%3,"Home"=>0,"End"=>2,_=>return};
-        e.prevent_default();state.go(DashboardRoute::Machine{mac:mac.get_value(),tab:tabs[next].into()});super::browser::focus_machine_tab();
-    }>{[("services","Services","grid"),("activity","Activity","activity"),("settings","Settings","sliders")].into_iter().map(move|(value,label,icon)|view!{<a href=DashboardRoute::Machine{mac:mac.get_value(),tab:value.into()}.path() class:active=tab.get_value()==value aria-current=if tab.get_value()==value{Some("page")}else{None} on:click=move|event:web_sys::MouseEvent|{if event.button()==0&&!event.ctrl_key()&&!event.meta_key()&&!event.shift_key()&&!event.alt_key(){event.prevent_default();state.go(DashboardRoute::Machine{mac:mac.get_value(),tab:value.into()});}}><Icon name=icon/>{label}</a>}).collect_view()}</nav>
-                    {match tab.get_value().as_str(){
-                        "activity"=>view!{<section class="machine-activity"><div class="section-heading"><div><h1>"Machine activity"</h1><p>"Visits to services saved on this machine."</p></div></div><HistoryPanel mac=mac.get_value() show_back=false on_back=Callback::new(move|()|state.go(DashboardRoute::Machine {mac:mac.get_value(),tab:"services".into()}))/></section>}.into_any(),
-                        "settings"=>view!{<section class="machine-settings"><div class="section-heading"><div><h1>"Machine settings"</h1><p>"Edit the machine details and preferences."</p></div></div><MachineDialog state initial=machine.get_value() creating=false embedded=true/></section>}.into_any(),
-                        _=>view!{<ServiceCatalog state mac=mac.get_value()/>}.into_any(),
-                    }}
-                </section>}
-            })}
-        </Show>}
+    view! {
+        <Show
+            when=move || current.get().is_some()
+            fallback=move || {
+                view! {
+                    <div class="glass empty-state">
+                        <h1>"Machine not found"</h1>
+                        <p>"It may have been removed from the dashboard."</p>
+                        <button class="button" on:click=move |_| state.go(DashboardRoute::Machines)>
+                            "All machines"
+                        </button>
+                    </div>
+                }
+            }
+        >
+            {move || {
+                current
+                    .get_untracked()
+                    .map(|machine| view! { <MachineDashboard state machine current tab /> })
+            }}
+        </Show>
+    }
+}
+
+#[component]
+fn MachineDashboard(
+    state: DashboardState,
+    machine: Machine,
+    current: Memo<Option<Machine>>,
+    tab: StoredValue<String>,
+) -> impl IntoView {
+    let mac = StoredValue::new(machine.mac.clone());
+    let route = move |tab: &str| DashboardRoute::Machine {
+        mac: mac.get_value(),
+        tab: tab.into(),
+    };
+    let machine_name = move || {
+        current
+            .get()
+            .map(|machine| machine.name)
+            .unwrap_or_default()
+    };
+    let machine_details = move || {
+        current.with(|machine| {
+            let Some(machine) = machine else {
+                return String::new();
+            };
+            let kind = MACHINE_TYPES
+                .iter()
+                .find(|(kind, _, _)| *kind == machine.machine_type)
+                .map_or("Machine", |(_, _, label)| *label);
+            format!("{kind} · {}", machine.ip)
+        })
+    };
+    let power_pending = move || {
+        state
+            .pending
+            .with(|pending| pending.contains_key(&mac.get_value()))
+    };
+    let power_label = move || {
+        if power_pending() {
+            "Please wait..."
+        } else if state.status(&mac.get_value()) != MachineStatus::Online {
+            "Wake machine"
+        } else if current.with(|machine| machine.as_ref().is_some_and(|m| m.can_be_turned_off)) {
+            "Shut down"
+        } else {
+            "Set up client"
+        }
+    };
+    let on_power = move |_| {
+        let Some(machine) = current.get_untracked() else {
+            return;
+        };
+        if state.status(&machine.mac) != MachineStatus::Online {
+            state.power(machine, true);
+        } else if machine.can_be_turned_off {
+            state.dialog.set(Some(DialogView::Shutdown {
+                machine: Box::new(machine),
+            }));
+        } else {
+            state.go(route("settings"));
+        }
+    };
+
+    const TABS: [(&str, &str, &str); 3] = [
+        ("services", "Services", "grid"),
+        ("activity", "Activity", "activity"),
+        ("settings", "Settings", "sliders"),
+    ];
+    let on_tab_key = move |event: web_sys::KeyboardEvent| {
+        let position = TABS
+            .iter()
+            .position(|(value, _, _)| tab.with_value(|active| *value == active))
+            .unwrap_or(0);
+        let next = match event.key().as_str() {
+            "ArrowRight" => (position + 1) % TABS.len(),
+            "ArrowLeft" => (position + TABS.len() - 1) % TABS.len(),
+            "Home" => 0,
+            "End" => TABS.len() - 1,
+            _ => return,
+        };
+        event.prevent_default();
+        state.go(route(TABS[next].0));
+        super::browser::focus_machine_tab();
+    };
+    let tabs = TABS
+        .into_iter()
+        .map(|(value, label, icon)| {
+            let active = tab.with_value(|tab| tab == value);
+            let href = route(value).path();
+            let open_tab = move |event: web_sys::MouseEvent| {
+                if event.button() != 0
+                    || event.ctrl_key()
+                    || event.meta_key()
+                    || event.shift_key()
+                    || event.alt_key()
+                {
+                    return;
+                }
+                event.prevent_default();
+                state.go(route(value));
+            };
+            view! {
+                <a
+                    href=href
+                    class:active=active
+                    aria-current=active.then_some("page")
+                    on:click=open_tab
+                >
+                    <Icon name=icon />
+                    {label}
+                </a>
+            }
+        })
+        .collect_view();
+
+    let panel = tab.with_value(|tab| match tab.as_str() {
+        "activity" => view! {
+            <section class="machine-activity">
+                <div class="section-heading">
+                    <div>
+                        <h1>"Machine activity"</h1>
+                        <p>"Visits to services saved on this machine."</p>
+                    </div>
+                </div>
+                <HistoryPanel
+                    mac=mac.get_value()
+                    show_back=false
+                    on_back=Callback::new(move |()| state.go(route("services")))
+                />
+            </section>
+        }
+        .into_any(),
+        "settings" => view! {
+            <section class="machine-settings">
+                <div class="section-heading">
+                    <div>
+                        <h1>"Machine settings"</h1>
+                        <p>"Edit the machine details and preferences."</p>
+                    </div>
+                </div>
+                <MachineDialog state initial=machine creating=false embedded=true />
+            </section>
+        }
+        .into_any(),
+        _ => view! { <ServiceCatalog state mac=mac.get_value() /> }.into_any(),
+    });
+
+    view! {
+        <section class="machine-dashboard">
+            <nav class="breadcrumbs" aria-label="Breadcrumb">
+                <button on:click=move |_| state.go(DashboardRoute::Machines)>
+                    <Icon name="arrow" />
+                    "Machines"
+                </button>
+                <Icon name="chevron" />
+                <span>{machine_name}</span>
+            </nav>
+
+            <header class="machine-page-header">
+                <MachineGlyph state mac=mac.get_value() large=true />
+                <div>
+                    <h1>{machine_name}</h1>
+                    <p>{machine_details}</p>
+                </div>
+                <button class="button machine-power" disabled=power_pending on:click=on_power>
+                    <Icon name="power" />
+                    {power_label}
+                </button>
+            </header>
+
+            <nav class="machine-page-tabs" aria-label="Machine sections" on:keydown=on_tab_key>
+                {tabs}
+            </nav>
+
+            {panel}
+        </section>
+    }
 }
 
 #[component]
@@ -68,15 +246,133 @@ pub fn MachineList(state: DashboardState) -> impl IntoView {
             })
             .collect::<Vec<_>>()
     });
-    view! {<section class="all-machines"><div class="section-heading"><div><h1>"All machines"</h1><p>"Your machines and their connection status."</p></div><button class="button button-primary" on:click=move|_|state.add_machine()><Icon name="plus"/>"Add machine"</button></div>
-        <div class="machine-statistics"><div class="glass"><span>"Total machines"</span><strong>{move||state.machines.get().len()}</strong></div><div class="glass"><span>"Online"</span><strong>{move||count(MachineStatus::Online)}</strong></div><div class="glass"><span>"Unreachable"</span><strong>{move||count(MachineStatus::Unreachable)}</strong></div></div>
-        <div class="catalog-toolbar"><label class="search-field"><Icon name="search"/><input aria-label="Filter machines" placeholder="Filter by machine or IP" type="search" prop:value=move||query.get() on:input=move|e|query.set(event_target_value(&e))/></label><select aria-label="Machine status" prop:value=move||filter.get() on:change=move|e|filter.set(match event_target_value(&e).as_str(){"online"=>"online","unreachable"=>"unreachable",_=>"all"})><option value="all">"All statuses"</option><option value="online">"Online"</option><option value="unreachable">"Unreachable"</option></select></div>
-        <div class="machine-list-scroll"><div class="machine-grid"><For each=move||visible.get() key=|m|format!("{}-{}-{}-{}",m.mac,m.name,m.ip,m.port_forwards.len()) children=move|m|view!{<MachineSummary state machine=m/>}/></div><Show when=move||visible.get().is_empty()><div class="glass empty-state"><Icon name="server"/><h2>{move||if state.machines.get().is_empty(){"No machines yet"}else{"No matching machines"}}</h2><p>{move||if state.machines.get().is_empty(){"Add a machine to connect your services."}else{"Try another name, IP address or status."}}</p><button class="button button-primary" on:click=move|_|{if state.machines.get_untracked().is_empty(){state.add_machine();}else{query.set(String::new());filter.set("all");}}>{move||if state.machines.get().is_empty(){"Add machine"}else{"Clear filters"}}</button></div></Show></div>
-    </section>}
+    view! {
+        <section class="all-machines">
+            <div class="section-heading">
+                <div>
+                    <h1>"All machines"</h1>
+                    <p>"Your machines and their connection status."</p>
+                </div>
+                <button class="button button-primary" on:click=move |_| state.add_machine()>
+                    <Icon name="plus" />
+                    "Add machine"
+                </button>
+            </div>
+            <div class="machine-statistics">
+                <div class="glass">
+                    <span>"Total machines"</span>
+                    <strong>{move || state.machines.get().len()}</strong>
+                </div>
+                <div class="glass">
+                    <span>"Online"</span>
+                    <strong>{move || count(MachineStatus::Online)}</strong>
+                </div>
+                <div class="glass">
+                    <span>"Unreachable"</span>
+                    <strong>{move || count(MachineStatus::Unreachable)}</strong>
+                </div>
+            </div>
+            <div class="catalog-toolbar">
+                <label class="search-field">
+                    <Icon name="search" />
+                    <input
+                        aria-label="Filter machines"
+                        placeholder="Filter by machine or IP"
+                        type="search"
+                        prop:value=move || query.get()
+                        on:input=move |e| query.set(event_target_value(&e))
+                    />
+                </label>
+                <select
+                    aria-label="Machine status"
+                    prop:value=move || filter.get()
+                    on:change=move |e| {
+                        filter
+                            .set(
+                                match event_target_value(&e).as_str() {
+                                    "online" => "online",
+                                    "unreachable" => "unreachable",
+                                    _ => "all",
+                                },
+                            )
+                    }
+                >
+                    <option value="all">"All statuses"</option>
+                    <option value="online">"Online"</option>
+                    <option value="unreachable">"Unreachable"</option>
+                </select>
+            </div>
+            <div class="machine-list-scroll">
+                <div class="machine-grid">
+                    <For
+                        each=move || visible.get()
+                        key=|m| format!("{}-{}-{}-{}", m.mac, m.name, m.ip, m.port_forwards.len())
+                        children=move |m| view! { <MachineSummary state machine=m /> }
+                    />
+                </div>
+                <Show when=move || visible.get().is_empty()>
+                    <div class="glass empty-state">
+                        <Icon name="server" />
+                        <h2>
+                            {move || {
+                                if state.machines.get().is_empty() {
+                                    "No machines yet"
+                                } else {
+                                    "No matching machines"
+                                }
+                            }}
+                        </h2>
+                        <p>
+                            {move || {
+                                if state.machines.get().is_empty() {
+                                    "Add a machine to connect your services."
+                                } else {
+                                    "Try another name, IP address or status."
+                                }
+                            }}
+                        </p>
+                        <button
+                            class="button button-primary"
+                            on:click=move |_| {
+                                if state.machines.get_untracked().is_empty() {
+                                    state.add_machine();
+                                } else {
+                                    query.set(String::new());
+                                    filter.set("all");
+                                }
+                            }
+                        >
+                            {move || {
+                                if state.machines.get().is_empty() {
+                                    "Add machine"
+                                } else {
+                                    "Clear filters"
+                                }
+                            }}
+                        </button>
+                    </div>
+                </Show>
+            </div>
+        </section>
+    }
 }
 
 #[component]
 fn MachineSummary(state: DashboardState, machine: Machine) -> impl IntoView {
     let machine = StoredValue::new(machine);
-    view! {<article class="glass machine-summary"><button class="machine-summary-link" aria-label=format!("Open {}",machine.get_value().name) on:click=move|_|state.open(machine.get_value(),false)><MachineGlyph state mac=machine.get_value().mac large=true/><h2>{machine.get_value().name}</h2><code>{machine.get_value().ip}</code><p>{format!("{} services",machine.get_value().port_forwards.len())}</p><span>"Open dashboard"<Icon name="arrow"/></span></button></article>}
+    view! {
+        <article class="glass machine-summary">
+            <button
+                class="machine-summary-link"
+                aria-label=format!("Open {}", machine.get_value().name)
+                on:click=move |_| state.open(machine.get_value(), false)
+            >
+                <MachineGlyph state mac=machine.get_value().mac large=true />
+                <h2>{machine.get_value().name}</h2>
+                <code>{machine.get_value().ip}</code>
+                <p>{format!("{} services", machine.get_value().port_forwards.len())}</p>
+                <span>"Open dashboard"<Icon name="arrow" /></span>
+            </button>
+        </article>
+    }
 }

@@ -59,7 +59,7 @@ fn service_icon(kind: Option<&str>, protocol: ServiceProtocol) -> &'static str {
         return "terminal";
     }
     match kind {
-        Some("jellyfin" | "plex") => "film",
+        Some("jellyfin") => "film",
         Some("grafana") => "chart",
         Some("portainer") => "box",
         Some("home_assistant") => "home",

@@ -462,7 +462,7 @@ async fn probe_port(
             }
         }
     }
-    let mut identity = identify::identify(&[], None, false);
+    let mut identity = identify::identify(&[]);
     identity.suggest_known_port(port);
     let mut evidence = vec![
         "TCP connection accepted".into(),
@@ -551,10 +551,6 @@ async fn probe_http(
             .get(header::SERVER)
             .and_then(|s| s.to_str().ok())
             .map(|s| s.chars().take(160).collect::<String>());
-        let plex = response
-            .headers()
-            .keys()
-            .any(|h| h.as_str().starts_with("x-plex-"));
         let next = response
             .headers()
             .get(header::LOCATION)
@@ -572,7 +568,7 @@ async fn probe_http(
             }) {
                 evidence.push(format!("HTTP redirect {}", response.status().as_u16()));
                 if fallback.is_none() {
-                    let mut identity = identify::identify(&[], server.as_deref(), plex);
+                    let mut identity = identify::identify(&[]);
                     identity.suggest_known_port(port);
                     fallback = Some(DiscoveredService {
                         id: format!("{}:{port}", protocol.scheme()),
@@ -632,7 +628,7 @@ async fn probe_http(
         {
             return Err(ProbeFailure::Tls);
         }
-        let mut product = identify::identify(&body, server.as_deref(), plex);
+        let mut product = identify::identify(&body);
         product.suggest_known_port(port);
         let icon_url = wakezilla_common::service_favicon_url(&ip.to_string(), protocol, port);
         let favicon_url = if let Some(icon_url) = icon_url {

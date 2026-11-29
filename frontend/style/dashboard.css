@@ -56,10 +56,6 @@ body:has(.dashboard-v2) .landscape { background: linear-gradient(110deg,rgba(20,
 .service-icon-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .service-icon-actions .button { min-height: 36px; padding: 8px 12px; font-size: 12px; }
 .service-icon-filename { display: block; margin-top: 8px; overflow-wrap: anywhere; }
-.app-icon-film { background: rgba(226,185,91,.14); color: #e7c293; }
-.app-icon-chart { background: rgba(226,143,83,.14); color: #f5b381; }
-.app-icon-globe { background: rgba(185,155,218,.14); color: #c8b0e6; }
-.app-icon-home { background: rgba(155,218,186,.12); color: var(--green); }
 .source-label { margin: 24px 0 10px; }
 .service-source { display: flex; gap: 12px; align-items: center; width: 100%; background: transparent; text-align: left; padding: 0 0 14px; color: var(--green); }
 .service-source strong { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
