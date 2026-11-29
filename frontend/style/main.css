@@ -333,7 +333,7 @@ dialog[data-view="setup"] { width: min(650px, calc(100% - 32px)); }
 .service-remove .icon { width: 16px; height: 16px; }
 .services-empty { color: var(--muted); font-size: 12px; padding: 15px; border: 1px dashed var(--line); border-radius: 9px; }
 .edit-feedback { min-height: 18px; margin-top: 14px; font-size: 12px; color: var(--green); }
-.edit-actions { position: sticky; bottom: 0; background: var(--modal-bg); border-top: 1px solid var(--line); padding: 17px 0; margin-top: 10px; margin-bottom: -28px; z-index: 1; }
+.edit-actions { border-top: 1px solid var(--line); padding: 17px 0; margin-top: 10px; }
 .edit-actions > span { margin-right: auto; align-self: center; font-size: 10px; color: var(--subtle); }
 .machine-name, .service-chip { overflow-wrap: anywhere; }
 .modal-note { display: flex; align-items: flex-start; gap: 7px; font-size: 10px; color: var(--subtle); line-height: 1.65; margin-top: 18px; }
@@ -403,7 +403,7 @@ dialog[data-view="setup"] { width: min(650px, calc(100% - 32px)); }
   .service-edit-row .port-direction { display: none; }
   .service-edit-row .field input { font-size: 16px; }
   .service-remove { height: 43px; width: 30px; }
-  .edit-actions { margin-bottom: -22px; padding: 15px 0; flex-wrap: wrap; }
+  .edit-actions { padding: 15px 0; flex-wrap: wrap; }
   .edit-actions > span { flex-basis: 100%; font-size: 10px; }
   .edit-actions .button { min-height: 42px; font-size: 12px; }
 }

@@ -7,6 +7,156 @@ use serde_json::Value;
 
 const API_BASE: &str = "/api";
 
+pub async fn upload_service_icon(bytes: &[u8]) -> Result<String, String> {
+    let icon: wakezilla_common::UploadedServiceIcon = decode_response(
+        Request::post("/api/service-icons")
+            .header("content-type", "image/png")
+            .body(js_sys::Uint8Array::from(bytes))
+            .map_err(|error| error.to_string())?
+            .send()
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+    .await?;
+    Ok(icon.icon_url)
+}
+
+pub async fn get_onboarding() -> Result<wakezilla_common::OnboardingState, String> {
+    decode_response(
+        Request::get("/api/onboarding")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?,
+    )
+    .await
+}
+pub async fn change_onboarding(
+    action: &wakezilla_common::OnboardingAction,
+) -> Result<wakezilla_common::OnboardingState, String> {
+    decode_response(
+        Request::put("/api/onboarding")
+            .json(action)
+            .map_err(|e| e.to_string())?
+            .send()
+            .await
+            .map_err(|e| e.to_string())?,
+    )
+    .await
+}
+pub async fn register_client(
+    machine: &Machine,
+) -> Result<wakezilla_common::RegisteredMachine, String> {
+    decode_response(
+        Request::post("/api/onboarding/machines")
+            .json(machine)
+            .map_err(|e| e.to_string())?
+            .send()
+            .await
+            .map_err(|e| e.to_string())?,
+    )
+    .await
+}
+pub async fn save_service(
+    mac: &str,
+    original: Option<&crate::models::PortForward>,
+    service: &crate::models::PortForward,
+) -> Result<Machine, String> {
+    let response = if let Some(original) = original {
+        Request::put(&machine_url(
+            mac,
+            &format!("/services/{}", original.local_port),
+        ))
+        .json(&wakezilla_common::EditService {
+            expected: original.clone(),
+            service: service.clone(),
+        })
+    } else {
+        Request::post(&machine_url(mac, "/services")).json(service)
+    }
+    .map_err(|e| e.to_string())?
+    .send()
+    .await
+    .map_err(|e| e.to_string())?;
+    decode_response(response).await
+}
+pub async fn delete_service(
+    mac: &str,
+    service: &crate::models::PortForward,
+) -> Result<Machine, String> {
+    let response = Request::delete(&machine_url(
+        mac,
+        &format!("/services/{}", service.local_port),
+    ))
+    .json(&wakezilla_common::DeleteService {
+        expected: service.clone(),
+    })
+    .map_err(|e| e.to_string())?
+    .send()
+    .await
+    .map_err(|e| e.to_string())?;
+    decode_response(response).await
+}
+
+pub async fn start_service_scan(
+    mac: &str,
+    payload: &crate::models::StartServiceScan,
+) -> Result<crate::models::ServiceScan, String> {
+    let response = Request::post(&machine_url(mac, "/service-scans"))
+        .json(payload)
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    decode_response(response).await
+}
+
+pub async fn latest_service_scan(mac: &str) -> Result<Option<crate::models::ServiceScan>, String> {
+    let response = Request::get(&machine_url(mac, "/service-scans"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    decode_response(response).await
+}
+
+fn service_scan_url(id: &str, action: &str) -> String {
+    format!(
+        "{API_BASE}/service-scans/{}{action}",
+        encode_path_segment(id)
+    )
+}
+
+pub async fn get_service_scan(id: &str) -> Result<Option<crate::models::ServiceScan>, String> {
+    let response = Request::get(&service_scan_url(id, ""))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if matches!(response.status(), 404 | 410) {
+        return Ok(None);
+    }
+    decode_response(response).await.map(Some)
+}
+
+pub async fn cancel_service_scan(id: &str) -> Result<crate::models::ServiceScan, String> {
+    let response = Request::post(&service_scan_url(id, "/cancel"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    decode_response(response).await
+}
+
+pub async fn import_services(
+    id: &str,
+    payload: &crate::models::ImportServices,
+) -> Result<crate::models::ImportedServices, String> {
+    let response = Request::post(&service_scan_url(id, "/import"))
+        .json(payload)
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    decode_response(response).await
+}
+
 fn encode_path_segment(segment: &str) -> String {
     let mut encoded = String::with_capacity(segment.len());
     for byte in segment.bytes() {

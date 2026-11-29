@@ -4,6 +4,5 @@ dist
 frontend-dist
 machines.json
 access_history.json
-docs/plans/
-docs/superpowers/plans/
+**/node_modules/
 .worktrees/

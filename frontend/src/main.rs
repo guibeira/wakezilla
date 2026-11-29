@@ -20,8 +20,7 @@ fn App() -> impl IntoView {
         <Title text="Wakezilla" />
         <Router>
                 <Routes fallback=|| view! { <p>"Page not found. "<a href="/">"Return to dashboard"</a></p> }>
-                    <Route path=path!("/") view=HomePage />
-                    <Route path=path!("/machines/:mac") view=HomePage />
+                    <Route path=path!("/*any") view=HomePage />
                 </Routes>
         </Router>
     }

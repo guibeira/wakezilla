@@ -29,6 +29,7 @@ fn state(dir: &TempDir) -> AppState {
     AppState {
         machines: Arc::new(RwLock::new(vec![])),
         proxies: Arc::new(RwLock::new(HashMap::new())),
+        service_scans: Default::default(),
         config: Arc::new(config),
         turn_off_limiter: Arc::new(TurnOffLimiter::new()),
         monitor_handle: Arc::new(std::sync::Mutex::new(None)),

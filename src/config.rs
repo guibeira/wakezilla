@@ -40,6 +40,44 @@ pub struct Config {
     /// Authentication settings for destructive client operations.
     #[serde(default)]
     pub security: SecurityConfig,
+
+    /// Limits for TCP service discovery and HTTP metadata on registered clients.
+    #[serde(default)]
+    pub discovery: DiscoveryConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoveryConfig {
+    pub concurrency: usize,
+    pub global_concurrency: usize,
+    pub max_active_jobs: usize,
+    pub max_stored_jobs: usize,
+    pub connect_timeout_ms: u64,
+    pub request_timeout_ms: u64,
+    pub max_body_bytes: usize,
+    pub max_results: usize,
+    pub result_ttl_secs: u64,
+    pub max_duration_secs: u64,
+    pub max_redirects: usize,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: 32,
+            global_concurrency: 64,
+            max_active_jobs: 4,
+            max_stored_jobs: 64,
+            connect_timeout_ms: 750,
+            request_timeout_ms: 3000,
+            max_body_bytes: 64 * 1024,
+            max_results: 1024,
+            result_ttl_secs: 1800,
+            max_duration_secs: 1800,
+            max_redirects: 3,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]

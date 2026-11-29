@@ -174,31 +174,67 @@ pub async fn start_with_shutdown(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let port = config.server.proxy_port;
+    // A damaged database must not appear to be an empty first-run installation.
     let initial_machines = match web::load_machines_with_config(&config) {
         Ok(machines) => machines,
-        Err(err) => {
-            error!("Failed to load machines from storage: {err}");
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
             Vec::new()
         }
+        Err(error) => return Err(error),
     };
+    // Bind before starting background work so a bind failure has no side effects.
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = TcpListener::bind(addr).await?;
 
     let max_access_records = config.storage.max_access_records;
     let access_log = crate::access_log::AccessLog::load_with_config(max_access_records, &config);
     let state = AppState {
         machines: Arc::new(RwLock::new(initial_machines.clone())),
         proxies: Arc::new(RwLock::new(HashMap::new())),
+        service_scans: Arc::new(crate::service_discovery::ServiceScanManager::new(
+            config.discovery.clone(),
+        )),
         config: Arc::new(config),
         turn_off_limiter: Arc::new(forward::TurnOffLimiter::new()),
         monitor_handle: Arc::new(std::sync::Mutex::new(None)),
         access_log: Arc::new(RwLock::new(access_log)),
     };
 
-    // Start global monitor
+    // JoinSet aborts periodic work when the server future ends or is dropped.
+    let mut background = tokio::task::JoinSet::new();
     web::start_global_monitor(&state);
+    struct MonitorGuard(AppState);
+    impl Drop for MonitorGuard {
+        fn drop(&mut self) {
+            if let Ok(mut handle) = self.0.monitor_handle.lock() {
+                if let Some(handle) = handle.take() {
+                    handle.abort();
+                }
+            }
+        }
+    }
+    let _monitor = MonitorGuard(state.clone());
+
+    {
+        let scans = state.service_scans.clone();
+        background.spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                if let Err(error) = scans.cleanup() {
+                    error!("Failed to expire service scans: {error}");
+                }
+            }
+        });
+    }
 
     {
         let flush_state = state.clone();
-        tokio::spawn(async move {
+        background.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.tick().await; // consume the immediate first tick
             loop {
@@ -224,8 +260,6 @@ pub async fn start_with_shutdown(
     let cors_layer = CorsLayer::permissive();
 
     let app = app.layer(ServiceBuilder::new().layer(cors_layer).into_inner());
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = TcpListener::bind(addr).await?;
     info!("listening on http://{}", listener.local_addr()?);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
@@ -267,6 +301,9 @@ async fn shutdown_signal() {
 
 pub fn api_routes(state: AppState) -> Router {
     Router::new()
+        .merge(crate::service_discovery::api::routes())
+        .merge(crate::dashboard_api::routes())
+        .merge(crate::service_discovery::icons::routes())
         .route("/api/interfaces", get(list_interfaces_handler))
         .route("/api/scan", get(scan_network_handler))
         .route(
@@ -518,7 +555,7 @@ async fn list_interfaces_handler() -> impl IntoResponse {
     }
 }
 
-fn validate_machine_config(
+pub(crate) fn validate_machine_config(
     machine: &wakezilla_common::Machine,
     machines: &[web::Machine],
     replacing: Option<&str>,
@@ -543,6 +580,26 @@ fn validate_machine_config(
     }
     let mut ports = std::collections::HashSet::new();
     for service in &machine.port_forwards {
+        if service
+            .icon_url
+            .as_deref()
+            .is_some_and(|url| !wakezilla_common::is_custom_service_icon_url(url))
+        {
+            errors.insert(
+                "port_forwards".into(),
+                vec!["Choose an uploaded service icon or use the automatic icon".into()],
+            );
+        }
+        if service
+            .description
+            .as_ref()
+            .is_some_and(|d| d.chars().count() > wakezilla_common::MAX_SERVICE_DESCRIPTION_CHARS)
+        {
+            errors.insert(
+                "port_forwards".into(),
+                vec!["Use a description with 1024 characters or fewer".into()],
+            );
+        }
         if service.local_port == 0 || service.target_port == 0 || !ports.insert(service.local_port)
         {
             errors.insert(
@@ -662,7 +719,7 @@ async fn show_machines_api(State(state): State<AppState>) -> impl IntoResponse {
     Json(
         machines
             .iter()
-            .map(web::machine_to_api_machine)
+            .map(|machine| web::machine_with_service_metadata(machine, &state.config))
             .collect::<Vec<_>>(),
     )
 }
@@ -673,7 +730,10 @@ async fn get_machine_details_api(
 ) -> Result<Json<wakezilla_common::Machine>, (axum::http::StatusCode, Json<serde_json::Value>)> {
     let machines = state.machines.read().await;
     if let Some(machine) = machines.iter().find(|m| m.mac == mac).cloned() {
-        Ok(Json(web::machine_to_api_machine(&machine)))
+        Ok(Json(web::machine_with_service_metadata(
+            &machine,
+            &state.config,
+        )))
     } else {
         Err((
             axum::http::StatusCode::NOT_FOUND,
@@ -713,6 +773,7 @@ async fn get_access_history_api(
                 local_port: pf.local_port,
                 target_port: pf.target_port,
                 timestamps: log.get(&key),
+                visits: log.visits(&key),
             }
         })
         .collect();
@@ -746,7 +807,13 @@ async fn update_machine_api(
         inactivity_period: payload
             .inactivity_period
             .unwrap_or(web::get_default_inactivity_period()),
-        port_forwards: payload.port_forwards.clone().unwrap_or_default(),
+        port_forwards: payload.port_forwards.clone().unwrap_or_else(|| {
+            old_machine
+                .port_forwards
+                .iter()
+                .map(web::internal_port_forward_to_api)
+                .collect()
+        }),
     };
     validate_machine_config(&api_machine, &machines, Some(&mac)).map_err(|errors| {
         (
@@ -767,41 +834,13 @@ async fn update_machine_api(
     };
     apply_shutdown_security(Some(&old_machine), &mut new_machine);
 
-    let mut updated = machines.clone();
-    updated[index] = new_machine.clone();
-    if let Err(e) = web::save_machines_with_config(&updated, &state.config) {
-        error!("Error saving machines: {}", e);
-        return Err((
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": "Failed to save machines" })),
-        ));
-    }
-    *machines = updated;
-    state.turn_off_limiter.remove_machine(&old_machine.mac);
-
-    // Stop old proxies if machine existed
-    {
-        let mut proxies = state.proxies.write().await;
-        let keys_to_stop: Vec<String> = proxies
-            .keys()
-            .filter(|key| key.starts_with(&mac))
-            .cloned()
-            .collect();
-
-        for key in keys_to_stop {
-            if let Some(tx) = proxies.get(&key) {
-                if tx.send(false).is_ok() {
-                    info!("Stopped old proxy for key: {}", key);
-                }
-            }
-            proxies.remove(&key);
+    crate::dashboard_api::replace_machine(&state, &mut machines, index, new_machine.clone())
+        .map_err(crate::dashboard_api::ApiError::into_parts)?;
+    if old_machine.ip != new_machine.ip || old_machine.mac != new_machine.mac {
+        if let Err(error) = state.service_scans.cancel_for_machine(&old_machine.mac) {
+            error!("Failed to cancel outdated service scans: {error}");
         }
-        drop(proxies);
     }
-
-    // Restart proxy with updated configuration
-    web::start_proxy_if_configured(&new_machine, &state);
-
     // Restart global monitor to pick up configuration changes
     web::restart_global_monitor(&state);
 
@@ -832,6 +871,9 @@ async fn delete_machine_api(
     *machines = updated;
     if let Some(machine) = removed {
         state.turn_off_limiter.remove_machine(&machine.mac);
+        if let Err(error) = state.service_scans.cancel_for_machine(&machine.mac) {
+            error!("Failed to cancel removed client's service scans: {error}");
+        }
     }
     let mut proxies = state.proxies.write().await;
     let prefix = format!("{}-", payload.mac);
@@ -994,6 +1036,7 @@ mod tests {
         let state = AppState {
             machines: Arc::new(RwLock::new(machines)),
             proxies: Arc::new(RwLock::new(HashMap::new())),
+            service_scans: Default::default(),
             config: Arc::new(config),
             turn_off_limiter: Arc::new(forward::TurnOffLimiter::new()),
             monitor_handle: Arc::new(std::sync::Mutex::new(None)),
@@ -1026,6 +1069,7 @@ mod tests {
             name: None,
             local_port,
             target_port,
+            ..Default::default()
         }
     }
 
@@ -1051,6 +1095,8 @@ mod tests {
                 name: "svc".to_string(),
                 local_port: *port,
                 target_port: 80,
+
+                ..Default::default()
             })
             .collect();
         machine
