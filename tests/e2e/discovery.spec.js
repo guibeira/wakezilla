@@ -102,8 +102,18 @@ test('scans, imports and forwards real HTTP, HTTPS and TCP services', async ({ p
     check(await existing.count()===1,'Existing service is not identified');
     check(await existing.locator('input[type=checkbox]').isDisabled(),'Existing service must not be imported twice');
     await noOverflow();
-    await page.getByRole('button',{name:`Details for port ${fixture.ports.unknown}`,exact:true}).click();
-    const detailButton = page.getByRole('button',{name:`Details for port ${fixture.ports.unknown}`,exact:true});
+    const detailButton = page.getByRole('button', {
+      name: `Details for port ${fixture.ports.unknown}`,
+      exact: true,
+    });
+    const description = page.getByLabel('Description (optional)');
+    const detectedDescription = 'Internal dashboard service description.';
+    const manualDescription = 'My notes about this dashboard.';
+    const serviceName = `Internal dashboard ${width}`;
+
+    await detailButton.click();
+    await expect(description).toHaveValue(detectedDescription);
+    await description.fill('Discard this description');
     await page.locator('#discovery-service-name').fill('Discard this name');
     await page.locator('#discovery-detail-local-port').fill('12345');
     await page.keyboard.press('Escape');
@@ -111,15 +121,24 @@ test('scans, imports and forwards real HTTP, HTTPS and TCP services', async ({ p
     await detailButton.click();
     await expect(page.locator('#discovery-service-name')).toHaveValue('Internal dashboard');
     await expect(page.locator('#discovery-detail-local-port')).not.toHaveValue('12345');
+    await expect(description).toHaveValue(detectedDescription);
+    await description.fill('Discard with Back');
     await page.locator('#discovery-service-name').fill('Discard with Back');
     await page.getByRole('button',{name:'Back',exact:true}).click();
     await expect(detailButton).toBeFocused();
     await detailButton.click();
     await expect(page.locator('#discovery-service-name')).toHaveValue('Internal dashboard');
-    await page.locator('#discovery-service-name').fill(`Internal dashboard ${width}`);
+    await expect(description).toHaveValue(detectedDescription);
+    await description.fill(manualDescription);
+    await page.locator('#discovery-service-name').fill(serviceName);
     await noOverflow();
-    await page.getByRole('button',{name:'Use this name',exact:true}).click();
-    await page.locator('.discovery-details-dialog').waitFor({state:'detached'});
+    await page.getByRole('button', { name: 'Apply changes', exact: true }).click();
+    await page.locator('.discovery-details-dialog').waitFor({ state: 'detached' });
+
+    const resultRow = page.locator('.discovery-results tr').filter({ has: detailButton });
+    const resultDescription = resultRow.locator('.service-description');
+    await expect(resultDescription).toHaveText(manualDescription);
+    await expect(resultDescription).toHaveAttribute('title', manualDescription);
     check(await page.locator('.result-select input:checked').count()===5,'Manual naming did not select the service');
     const fields = page.locator('.discovery-results tr:not(.configured) .result-port input');
     for(let i=0;i<5;i++)await fields.nth(i).fill(String(localPorts[i]));
@@ -140,7 +159,20 @@ test('scans, imports and forwards real HTTP, HTTPS and TCP services', async ({ p
     await page.locator('.discovery-success').waitFor();
     await page.waitForFunction(()=>Array.from(document.querySelectorAll('.service-card .service-favicon')).length===6&&Array.from(document.querySelectorAll('.service-card .service-favicon')).every(img=>img.complete&&img.naturalWidth>0));
     check(saved.added===5 && saved.machine.port_forwards.length===6,'The selected services were not appended');
-    check(saved.machine.port_forwards.some(p=>p.name===`Internal dashboard ${width}`&&p.name_source==='manual'),'Manual name was lost');
+    const dashboard = saved.machine.port_forwards.find(
+      service => service.target_port === fixture.ports.unknown
+    );
+    expect(dashboard).toMatchObject({
+      name: serviceName,
+      name_source: 'manual',
+      description: manualDescription,
+      description_source: 'manual',
+    });
+    const dashboardCard = page.locator('.service-card').filter({
+      has: page.getByRole('heading', { name: serviceName, exact: true }),
+    });
+    const cardDescription = dashboardCard.locator('.service-description');
+    await expect(cardDescription).toHaveText(manualDescription);
     const portainer = saved.machine.port_forwards.find(p=>p.service_kind==='portainer');
     check(portainer?.protocol==='https','HTTPS protocol was lost');
     await noOverflow();
@@ -162,6 +194,7 @@ test('scans, imports and forwards real HTTP, HTTPS and TCP services', async ({ p
     await openServices();
     await page.getByRole('button',{name:'Find services',exact:true}).waitFor();
     check(await page.locator('.service-card').count()===6,'Saved services were lost on reload');
+    await expect(cardDescription).toHaveText(manualDescription);
     if(width===1440) {
       await page.getByRole('button',{name:'Find services',exact:true}).click();
       await begin([fixture.empty_port]);

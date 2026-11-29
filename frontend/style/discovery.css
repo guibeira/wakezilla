@@ -139,7 +139,8 @@ dialog.discovery-details-dialog { position: fixed; inset: 0 0 0 auto; margin: 0;
 .discovery-evidence dt { color: var(--muted); }
 .discovery-evidence dd { margin: 0; overflow-wrap: anywhere; }
 .discovery-evidence code { font-size: 11px; }
-.discovery-details-dialog .field-grid { margin-top: 22px; }
+.discovery-details-dialog .field-grid,
+.discovery-description-field { margin-top: 22px; }
 .service-edit-row:has(.service-protocol-field) { grid-template-columns: minmax(100px, 1.4fr) minmax(65px, 1fr) 18px minmax(70px, 1fr) 76px 28px; }
 .service-protocol-field select { padding: 9px 6px; font-size: 12px; }
 @media (max-width: 1100px) {

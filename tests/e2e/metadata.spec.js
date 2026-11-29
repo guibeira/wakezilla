@@ -59,8 +59,12 @@ test('edits descriptions and uses downloaded favicons and SSH icons', async ({ p
     check((await tcpRow.innerText()).includes('TCP open'),'Non-HTTP port was lost or reported as HTTP');
     check(await tcpRow.locator('.result-address a').count()===0,'TCP address must not open a browser tab');
     await tcpRow.getByRole('button',{name:`Details for port ${fixture.ports.tcp}`,exact:true}).click();
+    const descriptionField = page.getByLabel('Description (optional)');
+    const tcpDescription = 'Local terminal service.';
+    await expect(descriptionField).toHaveValue('');
+    await descriptionField.fill(tcpDescription);
     await page.locator('#discovery-service-name').fill(`Terminal TCP ${width}`);
-    await page.getByRole('button',{name:'Use this name',exact:true}).click();
+    await page.getByRole('button', { name: 'Apply changes', exact: true }).click();
     const apiRow = page.locator('.discovery-results tbody tr').filter({has:page.getByRole('button',{name:`Details for port ${fixture.ports.ollama}`,exact:true})});
     check((await apiRow.innerText()).includes('200 OK'),'HTTP API without a page was not found');
     await apiRow.locator('input[type=checkbox]').check();
@@ -89,6 +93,7 @@ test('edits descriptions and uses downloaded favicons and SSH icons', async ({ p
     await page.getByRole('button',{name:'Save service',exact:true}).click();
     await web.getByText(notes,{exact:true}).waitFor();
     const tcp = page.locator('.service-card').filter({has:page.getByRole('heading',{name:`Terminal TCP ${width}`,exact:true})});
+    await expect(tcp.locator('.service-description')).toHaveText(tcpDescription);
     check(await tcp.locator('a.service-access').count()===0,'TCP service offers browser links');
     check(await tcp.locator('button.service-access').count()===2,'TCP addresses cannot be copied');
     await tcp.locator('button.via-wakezilla').click();

@@ -32,6 +32,7 @@ struct SelectionDraft {
     result: DiscoveredService,
     selected: ArcRwSignal<bool>,
     name: ArcRwSignal<String>,
+    description: ArcRwSignal<String>,
     local_port: ArcRwSignal<String>,
 }
 
@@ -47,6 +48,7 @@ impl SelectionDraft {
                     format!("Service {}", result.target_port)
                 }
             })),
+            description: ArcRwSignal::new(result.page_description.clone().unwrap_or_default()),
             local_port: ArcRwSignal::new(
                 result.local_port.unwrap_or(result.target_port).to_string(),
             ),
@@ -316,10 +318,16 @@ pub fn ServicesPage(
                 ));
                 return;
             }
+            let description = draft.description.with_untracked(|text| {
+                let text = text.trim();
+                (text != draft.result.page_description.as_deref().unwrap_or_default())
+                    .then(|| text.to_owned())
+            });
             selections.push(ImportServiceSelection {
                 result_id: draft.result.id,
                 name,
                 local_port,
+                description,
             });
         }
         if selections.is_empty() {
@@ -538,7 +546,25 @@ fn ResultRow(
     let local_label = format!("Local port for {}", initial_name.get_value());
     view! { <tr class:unknown=unknown&&!existing class:configured=existing>
         <td class="result-select"><input type="checkbox" aria-label=format!("Select {} on port {}", initial_name.get_value(),result.target_port) disabled=move || existing || busy.get() prop:checked=move || draft.with_value(|d| d.selected.get()) on:change=move |event| draft.with_value(|d| d.selected.set(event_target_checked(&event)))/></td>
-        <td class="result-name"><span class="discovery-app-icon"><ServiceFavicon src=result.favicon_url.clone() fallback=service_icon(result.service_kind.as_deref(),result.protocol) known=wakezilla_common::known_service_icon(result.service_kind.as_deref(),result.target_port)/></span><div><strong>{move || draft.with_value(|d| d.name.get())}</strong><ServiceDescription text=result.page_description.clone()/><Show when=move||existing><small class="result-configured">"Already saved"</small></Show></div></td>
+        <td class="result-name">
+            <span class="discovery-app-icon">
+                <ServiceFavicon
+                    src=result.favicon_url.clone()
+                    fallback=service_icon(result.service_kind.as_deref(), result.protocol)
+                    known=wakezilla_common::known_service_icon(result.service_kind.as_deref(), result.target_port)
+                />
+            </span>
+            <div>
+                <strong>{move || draft.with_value(|draft| draft.name.get())}</strong>
+                {move || {
+                    let text = draft.with_value(|draft| draft.description.get());
+                    view! { <ServiceDescription text=Some(text) /> }
+                }}
+                <Show when=move || existing>
+                    <small class="result-configured">"Already saved"</small>
+                </Show>
+            </div>
+        </td>
         <td class="result-address"><ServiceAddress url protocol=result.protocol/>{result.certificate_unverified.then(|| view! { <small class="discovery-certificate">"Unverified certificate"</small> })}</td>
         <td class="result-http"><span class="discovery-badge" class:warning={result.http_status.is_some_and(|status|status>=400)}>{http_status(result.http_status)}</span></td>
         <td class="result-port"><label class="visually-hidden" for=input_id.clone()>{local_label.clone()}</label><input id=input_id aria-label=local_label type="number" min="1" max="65535" required disabled=move || existing || busy.get() || !draft.with_value(|d| d.selected.get()) prop:value=move || draft.with_value(|d| d.local_port.get()) on:input=move |event| draft.with_value(|d| d.local_port.set(event_target_value(&event)))/></td>
@@ -551,6 +577,7 @@ fn ServiceDetails(draft: SelectionDraft, ip: String, on_close: Callback<()>) -> 
     let draft = StoredValue::new(draft);
     let result = draft.get_value().result;
     let name = RwSignal::new(draft.get_value().name.get_untracked());
+    let description = RwSignal::new(draft.with_value(|d| d.description.get_untracked()));
     let local_port = RwSignal::new(draft.get_value().local_port.get_untracked());
     let dialog = NodeRef::<leptos::html::Dialog>::new();
     let unknown = result.service_kind.is_none();
@@ -559,16 +586,138 @@ fn ServiceDetails(draft: SelectionDraft, ip: String, on_close: Callback<()>) -> 
             let _ = dialog.show_modal();
         }
     });
-    view! { <dialog class="discovery-details-dialog" node_ref=dialog lang="en" aria-labelledby="service-detail-title" on:close=move |_| on_close.run(())>
-        <form on:submit=move |event: web_sys::SubmitEvent| { event.prevent_default(); draft.with_value(|d| {d.name.set(name.get_untracked());d.local_port.set(local_port.get_untracked());d.selected.set(true);}); if let Some(dialog)=dialog.get(){dialog.close();} }>
-            <div class="discovery-details-heading"><span class="discovery-badge warning">{if unknown { "UNIDENTIFIED" } else { "SERVICE DETAILS" }}</span><button type="button" class="icon-button" aria-label="Close details" on:click=move |_| {if let Some(dialog)=dialog.get(){dialog.close();}}><Icon name="close"/></button></div>
-            <h2 id="service-detail-title">{if unknown { "One response. One service." } else { "Review the service details." }}</h2><p>"The TCP port is open. Review the available details, name, and local port before adding it."</p>
-            <dl class="glass discovery-evidence"><div><dt>"Address"</dt><dd><ServiceAddress url=service_url(&ip,&result) protocol=result.protocol/></dd></div><div><dt>"Response"</dt><dd>{http_status(result.http_status)}</dd></div><div><dt>"Page title"</dt><dd>{result.page_title.unwrap_or_else(|| "Not provided".into())}</dd></div><div><dt>"Description"</dt><dd>{result.page_description.unwrap_or_else(|| "Not provided".into())}</dd></div><div><dt>"Server"</dt><dd>{result.server.unwrap_or_else(|| "Not provided".into())}</dd></div>{result.evidence.into_iter().map(|e| view! { <div><dt>"Evidence"</dt><dd>{e}</dd></div> }).collect_view()}{result.body_truncated.then(|| view! { <div><dt>"Response body"</dt><dd>"Response partially read."</dd></div> })}</dl>
-            <div class="field"><label for="discovery-service-name">"Service name"</label><input id="discovery-service-name" autofocus required maxlength="80" disabled=result.already_configured prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/></div>
-            <div class="field-grid"><div class="field"><label>"Target port"</label><input readonly prop:value=result.target_port.to_string() aria-label="Target port"/></div><div class="field"><label for="discovery-detail-local-port">"Local port"</label><input id="discovery-detail-local-port" type="number" min="1" max="65535" required disabled=result.already_configured prop:value=move || local_port.get() on:input=move |event| local_port.set(event_target_value(&event))/></div></div>
-            <p class="discovery-help"><Icon name="info"/>"The local port opens the service through Wakezilla. You can change it."</p><div class="discovery-actions"><button class="button" type="button" on:click=move |_| {if let Some(dialog)=dialog.get(){dialog.close();}}>"Back"</button><button class="button button-primary" type="submit" disabled=result.already_configured><Icon name="check"/>"Use this name"</button></div>
-        </form>
-    </dialog> }
+    let existing = result.already_configured;
+    let close = move |_| {
+        if let Some(dialog) = dialog.get() {
+            dialog.close();
+        }
+    };
+    let apply_details = move |event: web_sys::SubmitEvent| {
+        event.prevent_default();
+        if existing {
+            return;
+        }
+        draft.with_value(|details| {
+            details.name.set(name.get_untracked());
+            details
+                .description
+                .set(description.with_untracked(|text| text.trim().to_owned()));
+            details.local_port.set(local_port.get_untracked());
+            details.selected.set(true);
+        });
+        if let Some(dialog) = dialog.get() {
+            dialog.close();
+        }
+    };
+    let url = service_url(&ip, &result);
+    let evidence = result
+        .evidence
+        .into_iter()
+        .map(|detail| {
+            view! {
+                <div><dt>"Evidence"</dt><dd>{detail}</dd></div>
+            }
+        })
+        .collect_view();
+
+    view! {
+        <dialog
+            class="discovery-details-dialog"
+            node_ref=dialog
+            lang="en"
+            aria-labelledby="service-detail-title"
+            on:close=move |_| on_close.run(())
+        >
+            <form on:submit=apply_details>
+                <div class="discovery-details-heading">
+                    <span class="discovery-badge warning">
+                        {if unknown { "UNIDENTIFIED" } else { "SERVICE DETAILS" }}
+                    </span>
+                    <button type="button" class="icon-button" aria-label="Close details" on:click=close>
+                        <Icon name="close" />
+                    </button>
+                </div>
+                <h2 id="service-detail-title">
+                    {if unknown { "One response. One service." } else { "Review the service details." }}
+                </h2>
+                <p>"Review the detected details before adding this service."</p>
+                <dl class="glass discovery-evidence">
+                    <div><dt>"Address"</dt><dd><ServiceAddress url protocol=result.protocol /></dd></div>
+                    <div><dt>"Response"</dt><dd>{http_status(result.http_status)}</dd></div>
+                    <div>
+                        <dt>"Page title"</dt>
+                        <dd>{result.page_title.unwrap_or_else(|| "Not provided".into())}</dd>
+                    </div>
+                    <div>
+                        <dt>"Detected description"</dt>
+                        <dd>{result.page_description.unwrap_or_else(|| "Not provided".into())}</dd>
+                    </div>
+                    <div>
+                        <dt>"Server"</dt>
+                        <dd>{result.server.unwrap_or_else(|| "Not provided".into())}</dd>
+                    </div>
+                    {evidence}
+                    {result.body_truncated.then(|| view! {
+                        <div><dt>"Response body"</dt><dd>"Response partially read."</dd></div>
+                    })}
+                </dl>
+
+                <div class="field">
+                    <label for="discovery-service-name">"Service name"</label>
+                    <input
+                        id="discovery-service-name"
+                        autofocus
+                        required
+                        maxlength="80"
+                        disabled=existing
+                        prop:value=move || name.get()
+                        on:input=move |event| name.set(event_target_value(&event))
+                    />
+                </div>
+                <div class="field discovery-description-field">
+                    <label for="discovery-service-description">"Description (optional)"</label>
+                    <textarea
+                        id="discovery-service-description"
+                        rows="3"
+                        maxlength=MAX_SERVICE_DESCRIPTION_CHARS
+                        disabled=existing
+                        prop:value=move || description.get()
+                        on:input=move |event| description.set(event_target_value(&event))
+                    />
+                </div>
+                <div class="field-grid">
+                    <div class="field">
+                        <label for="discovery-detail-target-port">"Target port"</label>
+                        <input id="discovery-detail-target-port" readonly prop:value=result.target_port.to_string() />
+                    </div>
+                    <div class="field">
+                        <label for="discovery-detail-local-port">"Local port"</label>
+                        <input
+                            id="discovery-detail-local-port"
+                            type="number"
+                            min="1"
+                            max="65535"
+                            required
+                            disabled=existing
+                            prop:value=move || local_port.get()
+                            on:input=move |event| local_port.set(event_target_value(&event))
+                        />
+                    </div>
+                </div>
+                <p class="discovery-help">
+                    <Icon name="info" />
+                    "The local port opens the service through Wakezilla. You can change it."
+                </p>
+                <div class="discovery-actions">
+                    <button class="button" type="button" on:click=close>"Back"</button>
+                    <button class="button button-primary" type="submit" disabled=existing>
+                        <Icon name="check" />
+                        "Apply changes"
+                    </button>
+                </div>
+            </form>
+        </dialog>
+    }
 }
 
 #[cfg(test)]

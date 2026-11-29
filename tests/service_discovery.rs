@@ -19,7 +19,7 @@ use wakezilla::{
     service_discovery::ServiceScanManager,
     web::{self, AppState},
 };
-use wakezilla_common::{ServiceScan, ServiceScanState};
+use wakezilla_common::{ServiceScan, ServiceScanState, MAX_SERVICE_DESCRIPTION_CHARS};
 
 struct Fixture {
     port: u16,
@@ -407,6 +407,68 @@ async fn detected_descriptions_refresh_and_manual_edits_survive_scans_and_restar
         let _ = sender.send(true);
     }
     drop(server);
+}
+
+#[tokio::test]
+async fn scan_import_validates_descriptions_and_keeps_an_explicit_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(&dir);
+    let server = fixture(
+        200,
+        "<title>Local charts</title><meta name=description content='Site description'>",
+        "",
+        Duration::ZERO,
+        false,
+    )
+    .await;
+    let scan = finished(&state, &start(&state, &[server.port], false).await).await;
+    let result = &scan.results[0];
+    assert_eq!(result.page_description.as_deref(), Some("Site description"));
+
+    let import_path = format!("/api/service-scans/{}/import", scan.id);
+    let mut selection = json!({
+        "result_id": result.id,
+        "name": "Local charts",
+        "local_port": unused_port(),
+        "description": "x".repeat(MAX_SERVICE_DESCRIPTION_CHARS + 1),
+    });
+    let (status, error) = request(
+        &state,
+        "POST",
+        &import_path,
+        json!({"services": [selection]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(state.machines.read().await[0].port_forwards.is_empty());
+
+    selection["description"] = json!("  ");
+    let (status, saved) = request(
+        &state,
+        "POST",
+        &import_path,
+        json!({"services": [selection]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert!(saved["machine"]["port_forwards"][0]["description"].is_null());
+    assert_eq!(
+        saved["machine"]["port_forwards"][0]["description_source"],
+        "manual"
+    );
+
+    finished(&state, &start(&state, &[server.port], false).await).await;
+    let restarted = self::state(&dir);
+    *restarted.machines.write().await = web::load_machines_with_config(&state.config).unwrap();
+    let (_, machine) = request(
+        &restarted,
+        "GET",
+        "/api/machines/02:00:00:00:00:01",
+        Value::Null,
+    )
+    .await;
+    assert!(machine["port_forwards"][0]["description"].is_null());
+    assert_eq!(machine["port_forwards"][0]["description_source"], "manual");
 }
 
 #[tokio::test]

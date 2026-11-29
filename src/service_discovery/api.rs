@@ -12,7 +12,8 @@ use axum::{
 use serde_json::json;
 use std::collections::HashSet;
 use wakezilla_common::{
-    ImportServices, ImportedServices, ServiceNameSource, ServiceScan, StartServiceScan,
+    ImportServices, ImportedServices, ServiceDescriptionSource, ServiceNameSource, ServiceScan,
+    StartServiceScan, MAX_SERVICE_DESCRIPTION_CHARS,
 };
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -216,6 +217,26 @@ async fn import(
                 "Review the name, local port and selected services.",
             ));
         }
+        let (description, description_source) = if let Some(text) = selection.description.as_deref()
+        {
+            let text = text.trim();
+            if text.chars().count() > MAX_SERVICE_DESCRIPTION_CHARS {
+                return Err(ApiError::service(
+                    StatusCode::BAD_REQUEST,
+                    &selection.result_id,
+                    format!("Use a description with {MAX_SERVICE_DESCRIPTION_CHARS} characters or fewer."),
+                ));
+            }
+            (
+                (!text.is_empty()).then(|| text.to_owned()),
+                ServiceDescriptionSource::Manual,
+            )
+        } else {
+            (
+                result.page_description.clone(),
+                ServiceDescriptionSource::Detected,
+            )
+        };
         if let Some(existing) = machine.port_forwards.iter().find(|p| {
             p.target_port == result.target_port
                 && (p.protocol == result.protocol
@@ -264,8 +285,8 @@ async fn import(
         let forward = web::PortForward {
             icon_url: None,
             name: name.into(),
-            description: result.page_description.clone(),
-            description_source: wakezilla_common::ServiceDescriptionSource::Detected,
+            description,
+            description_source,
             local_port: selection.local_port,
             target_port: result.target_port,
             protocol: result.protocol,

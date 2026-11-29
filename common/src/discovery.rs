@@ -155,6 +155,9 @@ pub struct ImportServiceSelection {
     pub result_id: String,
     pub name: String,
     pub local_port: u16,
+    /// Omit to use the detected description. An empty string clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
