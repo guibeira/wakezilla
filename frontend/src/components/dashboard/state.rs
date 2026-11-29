@@ -83,6 +83,7 @@ pub struct DashboardState {
     pub registration: RwSignal<Option<RegistrationStage>>,
     pub draft_machine: RwSignal<Machine>,
     pub onboarding: RwSignal<Option<wakezilla_common::OnboardingState>>,
+    pub onboarding_epoch: RwSignal<u64>,
     pub navigate: StoredValue<Option<Callback<String>>>,
     pub machines: RwSignal<Vec<Machine>>,
     pub statuses: RwSignal<HashMap<String, MachineStatus>>,
@@ -104,6 +105,7 @@ impl DashboardState {
             registration: RwSignal::new(None),
             draft_machine: RwSignal::new(super::new_machine()),
             onboarding: RwSignal::new(None),
+            onboarding_epoch: RwSignal::new(0),
             navigate: StoredValue::new(None),
             machines: RwSignal::new(vec![]),
             statuses: RwSignal::new(HashMap::new()),
@@ -118,6 +120,10 @@ impl DashboardState {
             toast_id: RwSignal::new(0),
             owner: StoredValue::new(Owner::current()),
         }
+    }
+    pub fn set_onboarding(self, progress: wakezilla_common::OnboardingState) {
+        self.onboarding_epoch.update(|epoch| *epoch += 1);
+        self.onboarding.set(Some(progress));
     }
     pub fn spawn(self, future: impl Future<Output = ()> + 'static) {
         self.owner.with_value(move |owner| {

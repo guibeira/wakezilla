@@ -56,8 +56,16 @@ pub fn HomePage() -> impl IntoView {
         }
         onboarding_loading.set(true);
         onboarding_error.set(None);
+        let epoch = state.onboarding_epoch.get_untracked();
         state.spawn(async move {
-            match api::get_onboarding().await {
+            let result = api::get_onboarding().await;
+            if state.onboarding_epoch.get_untracked() != epoch {
+                // A completed user action owns the newer setup state.
+                booted.set(true);
+                onboarding_loading.set(false);
+                return;
+            }
+            match result {
                 Ok(progress) => {
                     if !booted.get_untracked() {
                         if state.registration.get_untracked().is_none()
@@ -77,7 +85,7 @@ pub fn HomePage() -> impl IntoView {
                         }
                         booted.set(true);
                     }
-                    state.onboarding.set(Some(progress));
+                    state.set_onboarding(progress);
                 }
                 Err(message) => onboarding_error.set(Some(message)),
             }

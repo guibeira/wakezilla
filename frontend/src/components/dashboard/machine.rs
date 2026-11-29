@@ -112,6 +112,9 @@ pub fn MachineDialog(
     let feedback = RwSignal::new(String::new());
     let setup = RwSignal::<Option<ShutdownSetup>>::new(None);
     let setup_error = RwSignal::new(None);
+    let completion_pending = RwSignal::new(false);
+    let completion_error = RwSignal::new(None::<String>);
+    let completed_mac = RwSignal::new(None::<String>);
     let setup_revision = RwSignal::new(0u64);
     let load_setup = Callback::new(move |()| {
         if creating.get_untracked() {
@@ -145,22 +148,43 @@ pub fn MachineDialog(
     });
     let complete_setup = Callback::new(move |()| {
         let mac = stored.get_untracked().mac;
-        if !state.onboarding.with_untracked(|p| {
-            p.as_ref()
-                .and_then(|p| p.pending_machine.as_ref())
-                .is_some_and(|m| m.mac == mac)
-        }) {
+        if completion_pending.get_untracked()
+            || completed_mac.get_untracked().as_ref() == Some(&mac)
+            || !state.onboarding.with_untracked(|p| {
+                p.as_ref()
+                    .and_then(|p| p.pending_machine.as_ref())
+                    .is_some_and(|m| m.mac == mac)
+            })
+        {
             return;
         }
+        completion_pending.set(true);
+        completion_error.set(None);
         state.spawn(async move {
-            match api::change_onboarding(&wakezilla_common::OnboardingAction::Complete { mac })
-                .await
+            match api::change_onboarding(&wakezilla_common::OnboardingAction::Complete {
+                mac: mac.clone(),
+            })
+            .await
             {
-                Ok(progress) => state.onboarding.set(Some(progress)),
-                Err(message) => state.notify(
-                    format!("Client verified. Could not update setup progress: {message}"),
-                    true,
-                ),
+                Ok(progress) => {
+                    state.set_onboarding(progress);
+                    if completed_mac.try_get_untracked().is_some() {
+                        completed_mac.set(Some(mac));
+                    }
+                }
+                Err(message) => {
+                    if completion_error.try_get_untracked().is_some() {
+                        completion_error.set(Some(message));
+                    } else {
+                        state.notify(
+                            format!("Client verified. Could not update setup progress: {message}"),
+                            true,
+                        );
+                    }
+                }
+            }
+            if completion_pending.try_get_untracked().is_some() {
+                completion_pending.set(false);
             }
         });
     });
@@ -363,7 +387,7 @@ pub fn MachineDialog(
             </form>
         </Show>
         {move || match pane.get() {
-            Pane::Setup => view! { <SetupPanel state machine=stored.get_untracked() on_back on_later=on_back on_verified=complete_setup/> }.into_any(),
+            Pane::Setup => view! { <SetupPanel state machine=stored.get_untracked() busy=Signal::derive(move||completion_pending.get()) on_back on_later=Callback::new(move|()|{if completion_error.get_untracked().is_some(){complete_setup.run(());}else{on_back.run(());}}) on_verified=complete_setup/><ErrorMessage message=completion_error.into()/><Show when=move||completion_error.get().is_some()><button class="button button-primary" disabled=move||completion_pending.get() on:click=move|_|complete_setup.run(())>"Retry setup completion"</button></Show> }.into_any(),
             Pane::History => view! { <HistoryPanel mac=stored.get_untracked().mac on_back/> }.into_any(),
             Pane::Delete => view! { <p class="about-text">"The machine and its port forwarding rules will be removed from the dashboard. This action does not shut down the machine."</p><ErrorMessage message=error.into()/><div class="modal-actions"><button class="button" disabled=move || saving.get() on:click=move |_| pane.set(Pane::Edit)>"Cancel"</button><button class="button button-danger" disabled=move || saving.get() on:click=delete>"Delete machine"</button></div> }.into_any(),
             Pane::Shutdown => view! { <p class="about-text">"This machine's services will be unavailable after shutdown."</p><div class="modal-actions"><button class="button" on:click=move |_| pane.set(Pane::Edit)>"Back"</button><button class="button button-primary" disabled=pending on:click=move |_| { state.power(stored.get_untracked(), false); pane.set(Pane::Edit); }>"Shut down machine"</button></div> }.into_any(),

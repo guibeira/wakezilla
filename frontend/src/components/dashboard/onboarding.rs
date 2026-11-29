@@ -27,7 +27,7 @@ pub fn Registration(state: DashboardState) -> impl IntoView {
         state.spawn(async move {
             match api::change_onboarding(&OnboardingAction::Skip).await {
                 Ok(progress) => {
-                    state.onboarding.set(Some(progress));
+                    state.set_onboarding(progress);
                     state.registration.set(None);
                 }
                 Err(message) => {
@@ -59,7 +59,7 @@ pub fn Registration(state: DashboardState) -> impl IntoView {
                 Ok(progress) => {
                     completed.set(true);
                     state.draft_machine.set(submitted_machine);
-                    state.onboarding.set(Some(progress));
+                    state.set_onboarding(progress);
                     state.registration.set(Some(RegistrationStage::Success));
                 }
                 Err(message) => {
@@ -225,7 +225,7 @@ fn MachineIdentity(state: DashboardState) -> impl IntoView {
                         cache_mac.is_none(),
                     );
                     state.draft_machine.set(saved.machine);
-                    state.onboarding.set(Some(saved.onboarding));
+                    state.set_onboarding(saved.onboarding);
                     state.registration.set(Some(RegistrationStage::Install));
                 }
                 Err(message) => {

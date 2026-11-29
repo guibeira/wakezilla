@@ -235,6 +235,7 @@ test('late machine rename and deletion preserve the current route and editor', a
   await nav(page, 'All machines');
   await page.getByRole('button', { name: 'Open Other NAS', exact: true }).click();
   releaseRename.resolve();
+  await expect(page.locator('.toast')).toHaveText('Machine saved.');
   await expect(page).toHaveURL(/\/machines\/02:AA:BB:CC:DD:03\/services$/);
   await nav(page, 'All machines');
   await page.getByRole('button', { name: 'Open Review NAS', exact: true }).click();
@@ -247,6 +248,61 @@ test('late machine rename and deletion preserve the current route and editor', a
   await page.getByRole('button', { name: 'Add service', exact: true }).click();
   await page.locator('#service-name').fill('Keep my draft');
   releaseDelete.resolve();
+  await expect(page.locator('.toast')).toHaveText('Machine deleted.');
   await expect(page).toHaveURL(/\/machines\/02:AA:BB:CC:DD:03\/services$/);
   await expect(page.locator('#service-name')).toHaveValue('Keep my draft');
+});
+
+
+test('ignores startup onboarding data after the user skips setup', async ({ page, app }) => {
+  const waiting = deferred(), release = deferred();
+  let startup = true;
+  await mockDashboard(page, { machines: [], progress: { disposition: 'welcome', pending_machine: null, pending_registered: false }, handle: async ({ path, method, send }) => {
+    if (path === '/api/onboarding' && method === 'GET' && startup) {
+      startup = false; waiting.resolve(); await release.promise;
+      await send({ disposition: 'welcome', pending_machine: null, pending_registered: false }); return true;
+    }
+  }});
+  await page.goto(app.base);
+  await waiting.promise;
+  await nav(page, 'All machines');
+  await page.locator('.all-machines .section-heading').getByRole('button', { name: 'Add machine', exact: true }).click();
+  await page.getByRole('button', { name: 'Continue later', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'All machines', exact: true })).toBeVisible();
+  const response = page.waitForResponse(response => new URL(response.url()).pathname === '/api/onboarding' && response.request().method() === 'GET');
+  release.resolve(); await (await response).finished();
+  // Let fetch-body microtasks and the reactive render complete before checking
+  // that the stale response did not replace the dashboard.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(page.getByRole('heading', { name: 'All machines', exact: true })).toBeVisible();
+  await expect(page.locator('.onboarding')).toHaveCount(0);
+});
+
+
+test('retries completion from machine settings without duplicate requests', async ({ page, app }) => {
+  const pending = deferred(), release = deferred();
+  let attempts = 0;
+  const state = await mockDashboard(page, { progress: { disposition: 'skipped', pending_machine: machine(), pending_registered: true }, handle: async ({ path, method, body, send }) => {
+    if (path === '/api/onboarding' && method === 'PUT' && body.action === 'complete') {
+      attempts++;
+      if (attempts === 1) { await send({ error: 'Retry settings completion' }, 500); return true; }
+      pending.resolve(); await release.promise;
+    }
+  }});
+  await page.goto(`${app.base}/machines/${MAC}/settings`);
+  await page.locator('.client-setup-summary').getByRole('button', { name: 'Set up client', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Retry setup completion', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await pending.promise;
+  await expect(page.getByRole('button', { name: 'Done', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'View machine', exact: true })).toBeDisabled();
+  release.resolve();
+  await expect(page.getByRole('button', { name: 'Done', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Retry setup completion', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(page.locator('#machine-name')).toBeVisible();
+  await page.locator('.client-setup-summary').getByRole('button', { name: 'Set up client', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Client configured', exact: true })).toBeVisible();
+  expect(attempts).toBe(2);
+  expect(state.calls.filter(call => call.body?.action === 'complete')).toHaveLength(2);
 });
