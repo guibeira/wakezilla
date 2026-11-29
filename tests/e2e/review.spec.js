@@ -554,3 +554,73 @@ test('waits for a pending deletion before saving a replacement on the same port'
   await expect(page.locator('dialog[open]')).toHaveCount(0);
   expect(replacementStartedEarly).toBe(false);
 });
+
+
+for (const delayed of ['identity save', 'Resume']) {
+  test(`keeps newer Settings after a delayed ${delayed} response`, async ({ page, app }) => {
+    const waiting = deferred();
+    const release = deferred();
+    let settingsStarted = false;
+    await trackReplyHandling(page);
+
+    const state = await mockDashboard(page, {
+      progress: { disposition: 'skipped', pending_machine: machine(), pending_registered: true },
+      async handle({ route, path, method, body, send }) {
+        if (path === `/api/machines/${MAC}` && method === 'PUT') {
+          if (body.name === 'Newer settings name') {
+            settingsStarted = true;
+            return false;
+          }
+          state.machines[0] = { ...state.machines[0], name: body.name };
+          if (delayed === 'identity save') {
+            waiting.resolve();
+            await release.promise;
+          }
+          await send({});
+          return true;
+        }
+        if (path === '/api/onboarding' && body?.action === 'resume') {
+          const olderProgress = {
+            disposition: 'skipped',
+            pending_machine: structuredClone(state.machines[0]),
+            pending_registered: true,
+          };
+          waiting.resolve();
+          await release.promise;
+          await route.fulfill({ headers: { 'x-test-reply': 'resume' }, json: olderProgress });
+          return true;
+        }
+        if (path === '/api/test/barrier') {
+          await send({});
+          return true;
+        }
+      },
+    });
+
+    await page.goto(`${app.base}/machines/${MAC}/settings`);
+    await page.getByRole('link', { name: 'Services', exact: true }).click();
+    await page.getByRole('button', { name: 'Continue setup', exact: true }).click();
+    await page.getByRole('button', { name: 'Review machine details', exact: true }).click();
+    await page.locator('#register-name').fill('Older identity name');
+    await page.getByRole('button', { name: 'Save and install client', exact: true }).click();
+    await waiting.promise;
+
+    await page.goBack();
+    await page.locator('#machine-name').fill('Newer settings name');
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+    if (delayed === 'identity save') {
+      await page.evaluate(async () => { await fetch('/api/test/barrier'); });
+      expect(settingsStarted).toBe(false);
+      release.resolve();
+    }
+
+    await expect(page.getByText('Changes saved.', { exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Newer settings name', exact: true })).toBeVisible();
+    if (delayed === 'Resume') {
+      release.resolve();
+      await expect(page.locator('html')).toHaveAttribute('data-test-reply', 'resume');
+    }
+    await page.getByRole('button', { name: 'Continue setup', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Newer settings name is saved.', exact: true })).toBeVisible();
+  });
+}

@@ -9,7 +9,17 @@ use std::{
     sync::{Arc, Weak},
 };
 
-type ServiceWriteLocks = HashMap<(String, u16), Weak<futures::lock::Mutex<()>>>;
+type WriteLock = futures::lock::Mutex<()>;
+type WriteLocks = HashMap<(String, Option<u16>), Weak<WriteLock>>;
+
+fn write_lock(entries: &mut WriteLocks, mac: &str, port: Option<u16>) -> Arc<WriteLock> {
+    let entry = entries.entry((mac.to_owned(), port)).or_default();
+    entry.upgrade().unwrap_or_else(|| {
+        let lock = Arc::new(WriteLock::new(()));
+        *entry = Arc::downgrade(&lock);
+        lock
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MachineStatus {
@@ -105,7 +115,7 @@ pub struct DashboardState {
     pub toast: RwSignal<Option<(String, bool)>>,
     toast_id: RwSignal<u64>,
     owner: StoredValue<Option<Owner>>,
-    service_write_locks: StoredValue<ServiceWriteLocks>,
+    write_locks: StoredValue<WriteLocks>,
 }
 impl DashboardState {
     pub fn new() -> Self {
@@ -130,7 +140,7 @@ impl DashboardState {
             toast: RwSignal::new(None),
             toast_id: RwSignal::new(0),
             owner: StoredValue::new(Owner::current()),
-            service_write_locks: StoredValue::new(HashMap::new()),
+            write_locks: StoredValue::new(HashMap::new()),
         }
     }
     pub fn set_onboarding(self, progress: wakezilla_common::OnboardingState) {
@@ -240,6 +250,14 @@ impl DashboardState {
             }
         }
     }
+    pub fn machine_write_lock(self, mac: &str) -> Arc<WriteLock> {
+        self.write_locks
+            .try_update_value(|entries| {
+                entries.retain(|_, lock| lock.strong_count() > 0);
+                write_lock(entries, mac, None)
+            })
+            .unwrap_or_default()
+    }
     pub fn spawn_service_write(
         self,
         mac: &str,
@@ -250,16 +268,10 @@ impl DashboardState {
         ports.sort_unstable();
         ports.dedup();
         let mut locks = Vec::with_capacity(ports.len());
-        self.service_write_locks.update_value(|entries| {
+        self.write_locks.update_value(|entries| {
             entries.retain(|_, lock| lock.strong_count() > 0);
             for port in ports {
-                let entry = entries.entry((mac.to_owned(), port)).or_default();
-                let lock = entry.upgrade().unwrap_or_else(|| {
-                    let lock = Arc::new(futures::lock::Mutex::new(()));
-                    *entry = Arc::downgrade(&lock);
-                    lock
-                });
-                locks.push(lock);
+                locks.push(write_lock(entries, mac, Some(port)));
             }
         });
         self.spawn(async move {

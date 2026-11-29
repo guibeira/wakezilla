@@ -171,7 +171,9 @@ fn MachineIdentity(state: DashboardState) -> impl IntoView {
         let previous_mac = original_mac.get_value();
         state.registration_save_id.update(|id| *id += 1);
         let save_id = state.registration_save_id.get_untracked();
+        let write_lock = state.machine_write_lock(previous_mac.as_deref().unwrap_or(&machine.mac));
         state.spawn(async move {
+            let write_guard = write_lock.lock_owned().await;
             let existing = state.machines.with_untracked(|ms| {
                 ms.iter()
                     .find(|m| Some(&m.mac) == previous_mac.as_ref())
@@ -201,6 +203,7 @@ fn MachineIdentity(state: DashboardState) -> impl IntoView {
                         })
                         .unwrap_or(current.port_forwards);
                     state.saved(&current.mac, machine.clone(), false);
+                    drop(write_guard);
                     if original_mac.try_get_value().is_none()
                         || state.registration_save_id.get_untracked() != save_id
                     {
@@ -219,21 +222,23 @@ fn MachineIdentity(state: DashboardState) -> impl IntoView {
                     {
                         return Ok(None);
                     }
+                    let latest_machine = state.machines.with_untracked(|machines| {
+                        machines
+                            .iter()
+                            .find(|saved| saved.mac == machine.mac)
+                            .cloned()
+                    });
+                    let Some(latest_machine) = latest_machine else {
+                        return Ok(None);
+                    };
+                    // Settings and service writes can finish while Resume is pending.
                     if let Some(pending) = &mut progress.pending_machine
-                        && let Some(services) = state.machines.with_untracked(|machines| {
-                            machines
-                                .iter()
-                                .find(|current| {
-                                    current.mac == pending.mac
-                                        && current.port_forwards != machine.port_forwards
-                                })
-                                .map(|current| current.port_forwards.clone())
-                        })
+                        && pending.mac == latest_machine.mac
                     {
-                        pending.port_forwards = services;
+                        *pending = latest_machine.clone();
                     }
                     state.set_onboarding(progress);
-                    Ok(Some(machine))
+                    Ok(Some(latest_machine))
                 } else {
                     let saved = api::register_client(&machine).await?;
                     let exists = state.machines.with_untracked(|machines| {

@@ -246,7 +246,9 @@ pub fn MachineDialog(
         saving.set(true);
         error.set(None);
         feedback.set(String::new());
+        let write_lock = state.machine_write_lock(&original_mac);
         state.spawn(async move {
+            let _guard = write_lock.lock_owned().await;
             let result = if is_new {
                 api::create_machine(machine.clone()).await
             } else {
