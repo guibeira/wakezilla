@@ -83,7 +83,7 @@ tower = "0.5"
 tower-http  = {version = "0.6.6", features = [ "cors", "fs"] }
 mime_guess = "2.0"
 include_dir = "0.7.4"
-wakezilla-common = { path = "common", version = "0.1.0" }
+wakezilla-common = { path = "common", version = "0.2.0" }
 semver = "1.0"
 sha2 = "0.10"
 hmac = "0.12"
