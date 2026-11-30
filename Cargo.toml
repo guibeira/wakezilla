@@ -123,6 +123,8 @@ windows-service = "0.8.1"
 
 [target.'cfg(not(windows))'.dependencies]
 pnet = "0.34.0"
+simple-dns = "0.13"
+socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

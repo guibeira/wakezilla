@@ -6,7 +6,9 @@ use super::{
 };
 use crate::{
     api,
-    models::{DiscoveredDevice, NetworkInterface, UpdateMachinePayload, validate_machine_form},
+    models::{
+        DiscoveredDevice, Machine, NetworkInterface, UpdateMachinePayload, validate_machine_form,
+    },
 };
 use leptos::prelude::*;
 use wakezilla_common::OnboardingAction;
@@ -109,6 +111,22 @@ pub fn Registration(state: DashboardState) -> impl IntoView {
     </main>}
 }
 
+fn device_label(device: &DiscoveredDevice, machines: &[Machine]) -> (String, bool) {
+    let saved = machines
+        .iter()
+        .find(|machine| machine.mac.eq_ignore_ascii_case(&device.mac));
+    let name = device
+        .hostname
+        .as_deref()
+        .or_else(|| {
+            saved
+                .filter(|machine| machine.ip == device.ip)
+                .map(|machine| machine.name.as_str())
+        })
+        .unwrap_or("Name unavailable");
+    (name.to_owned(), saved.is_some())
+}
+
 #[component]
 fn ChooseMachine(
     state: DashboardState,
@@ -123,23 +141,14 @@ fn ChooseMachine(
     let error = RwSignal::new(None);
     leptos::task::spawn_local_scoped_with_cancellation(async move {
         match api::fetch_interfaces().await {
-            Ok(values) => {
-                interface.set(
-                    values
-                        .iter()
-                        .find(|v| v.is_up && !v.ip.starts_with("127."))
-                        .map(|v| v.name.clone())
-                        .unwrap_or_default(),
-                );
-                interfaces.set(values);
-            }
+            Ok(values) => interfaces.set(values),
             Err(message) => error.set(Some(message)),
         }
     });
-    view! {<section class="onboarding-content choose-machine"><p class="eyebrow">"YOUR MACHINE"</p><h1>"Choose a machine to connect."</h1><p class="section-intro">"Find it on your local network or enter its details manually."</p><div class="glass registration-search"><div class="field"><label for="register-interface">"Network interface"</label><select id="register-interface" disabled=move||scanning.get()||busy.get() prop:value=move||interface.get() on:change=move|e|interface.set(event_target_value(&e))><option value="">"Automatic selection"</option>{move||interfaces.get().into_iter().map(|i|view!{<option value=i.name.clone()>{format!("{} · {}",i.name,i.ip)}</option>}).collect_view()}</select></div><button class="button button-primary" disabled=move||scanning.get()||busy.get() on:click=move|_|{scanning.set(true);error.set(None);leptos::task::spawn_local_scoped_with_cancellation(async move{match api::fetch_scan_network(interface.get_untracked()).await{Ok(values)=>devices.set(values),Err(message)=>error.set(Some(message))};scanning.set(false);searched.set(true);});}><Icon name="scan"/>{move||if scanning.get(){"Searching..."}else{"Find machines"}}</button></div>
+    view! {<section class="onboarding-content choose-machine"><p class="eyebrow">"YOUR MACHINE"</p><h1>"Choose a machine to connect."</h1><p class="section-intro">"Find it on your local network or enter its details manually."</p><div class="glass registration-search"><div class="field"><label for="register-interface">"Network interface"</label><select id="register-interface" disabled=move||scanning.get()||busy.get() prop:value=move||interface.get() on:change=move|e|interface.set(event_target_value(&e))><option value="">"Automatic selection"</option>{move||interfaces.get().into_iter().map(|i|view!{<option value=i.name.clone()>{format!("{} · {}",i.name,i.ip)}</option>}).collect_view()}</select></div><button class="button button-primary" disabled=move||scanning.get()||busy.get() on:click=move|_|{scanning.set(true);error.set(None);devices.set(vec![]);leptos::task::spawn_local_scoped_with_cancellation(async move{match api::fetch_scan_network(interface.get_untracked()).await{Ok(values)=>devices.set(values),Err(message)=>error.set(Some(message))};scanning.set(false);searched.set(true);});}><Icon name="scan"/>{move||if scanning.get(){"Searching..."}else{"Find machines"}}</button></div>
     <ErrorMessage message=error.into()/><Show when=move||scanning.get()><p role="status">"Searching your local network..."</p></Show>
     <Show when=move||searched.get()&&!scanning.get()&&devices.get().is_empty()&&error.get().is_none()><div class="glass registration-empty"><h2>"No machines found"</h2><p>"Try another interface or add the machine manually."</p></div></Show>
-    <div class="registration-devices">{move||devices.get().into_iter().map(|d|{let added=state.machines.with(|ms|ms.iter().any(|m|m.mac.eq_ignore_ascii_case(&d.mac)));view!{<div class="glass discover-card"><Icon name="server"/><div><strong>{d.hostname.clone().unwrap_or_else(||"Unnamed machine".into())}</strong><code>{d.ip.clone()}</code><small>{d.mac.clone()}</small></div><button class="button" disabled=move||added||busy.get() on:click=move|_|{let mut m=new_machine();m.name=d.hostname.clone().unwrap_or_default();m.ip=d.ip.clone();m.mac=d.mac.clone();state.draft_machine.set(m);state.registration.set(Some(RegistrationStage::Identity));}>{if added{"Already added"}else{"Choose machine"}}</button></div>}}).collect_view()}</div>
+    <div class="registration-devices">{move||devices.get().into_iter().map(|d|{let (name,added)=state.machines.with(|machines|device_label(&d,machines));view!{<div class="glass discover-card"><Icon name="server"/><div><strong>{name}</strong><code>{d.ip.clone()}</code><small>{d.mac.clone()}</small></div><button class="button" disabled=move||added||busy.get() on:click=move|_|{let mut m=new_machine();m.name=d.hostname.clone().unwrap_or_default();m.ip=d.ip.clone();m.mac=d.mac.clone();state.draft_machine.set(m);state.registration.set(Some(RegistrationStage::Identity));}>{if added{"Already added"}else{"Choose machine"}}</button></div>}}).collect_view()}</div>
     <div class="modal-actions"><button class="button" disabled=move||busy.get() on:click=move|_|on_cancel.run(())>"Continue later"</button><button class="button" disabled=move||busy.get() on:click=move|_|{state.draft_machine.set(new_machine());state.registration.set(Some(RegistrationStage::Identity));}><Icon name="plus"/>"Add manually"</button></div></section>}
 }
 

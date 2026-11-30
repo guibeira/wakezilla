@@ -7,6 +7,7 @@ test('handles navigation, errors, settings and confirmed actions', async ({ page
   const width = page.viewportSize().width;
   const check = (value, message) => expect(value, message).toBeTruthy();
   page.setDefaultTimeout(15000);
+  const scanInterfaces = [];
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   const machines=['NAS','Mac Studio','Gaming PC','Raspberry Pi','Homelab','ThinkPad'].map((name,i)=>({
     name,mac:'02:00:00:00:00:0'+(i+1),ip:'192.168.1.'+(10+i),
@@ -38,7 +39,11 @@ test('handles navigation, errors, settings and confirmed actions', async ({ page
     if(path==='/api/machines'&&method==='GET')return state.failList?send({error:'Test load failure'},500):send(state.machines);
     if(path==='/api/machines/delete'){const {mac}=request.postDataJSON();state.machines=state.machines.filter(m=>m.mac!==mac);return send({status:'Machine deleted'});}
     if(path==='/api/interfaces')return send([{name:'eth-test',ip:'192.168.1.17',mac:'02:00:00:00:01:01',is_up:true}]);
-    if(path==='/api/scan'){check(url.searchParams.get('interface')==='eth-test','Wrong interface');return send([{ip:'192.168.1.90',mac:'02:00:00:00:00:90',hostname:'Test discovery'}]);}
+    if (path === '/api/scan') {
+      const iface = url.searchParams.get('interface');
+      scanInterfaces.push(iface);
+      return send([{ ip: '192.168.1.90', mac: '02:00:00:00:00:90', hostname: iface ? 'Test discovery' : null }]);
+    }
     const match=path.match(/^\/api\/machines\/([^/]+)(.*)$/);
     if(match){
       const [,mac,action]=match;let machine=state.machines.find(m=>m.mac===mac);
@@ -117,7 +122,21 @@ test('handles navigation, errors, settings and confirmed actions', async ({ page
     await page.getByRole('button',{name:'Shut down',exact:true}).click();await page.locator('dialog').getByRole('button',{name:'Shut down',exact:true}).click();state.statuses.set('02:00:00:00:00:01',false);await page.getByRole('button',{name:'Wake machine',exact:true}).waitFor();
     await open('Gaming PC');await page.getByRole('button',{name:'Wake machine',exact:true}).click();state.statuses.set('02:00:00:00:00:03',true);await page.getByRole('button',{name:'Shut down',exact:true}).waitFor();
     await open('Updated backup');await page.getByRole('link',{name:'Settings',exact:true}).click();await page.locator('.client-setup-summary').getByRole('button',{name:'Set up client',exact:true}).click();await page.getByRole('button',{name:'Set up client again',exact:true}).click();check(state.rotation===0,'Key rotated without confirmation');state.reachable=false;await page.getByRole('button',{name:'Generate new key',exact:true}).click();await page.locator('.setup-command').nth(1).filter({hasText:'TEST_ONLY_KEY_1'}).waitFor();check(state.rotation===1,'Key rotation missing');await page.getByRole('button',{name:'Continue later',exact:true}).click();
-    await nav('All machines');await page.locator('.all-machines .section-heading').getByRole('button',{name:'Add machine',exact:true}).click();await page.getByRole('button',{name:'Find machines',exact:true}).click();await page.getByRole('button',{name:'Choose machine',exact:true}).click();check(await page.locator('#register-mac').inputValue()==='02:00:00:00:00:90','Network discovery lost the MAC');await page.getByRole('button',{name:'Back',exact:true}).click();await page.getByRole('button',{name:'Continue later',exact:true}).click();
+    await nav('All machines');
+    await page.locator('.all-machines .section-heading').getByRole('button',{name:'Add machine',exact:true}).click();
+    const search = page.getByRole('button', { name: 'Find machines', exact: true });
+    await search.click();
+    await expect(page.locator('.discover-card')).toContainText('Name unavailable');
+    await expect(page.locator('.discover-card')).toContainText('192.168.1.90');
+    await page.locator('#register-interface').selectOption('eth-test');
+    await search.click();
+    await expect(page.locator('.discover-card')).toContainText('Test discovery');
+    expect(scanInterfaces).toEqual([null, 'eth-test']);
+    await page.getByRole('button',{name:'Choose machine',exact:true}).click();
+    await expect(page.locator('#register-mac')).toHaveValue('02:00:00:00:00:90');
+    await expect(page.locator('#register-name')).toHaveValue('Test discovery');
+    await page.getByRole('button',{name:'Back',exact:true}).click();
+    await page.getByRole('button',{name:'Continue later',exact:true}).click();
     await open('Updated backup');await page.getByRole('link',{name:'Settings',exact:true}).click();await page.getByRole('button',{name:'Delete machine',exact:true}).click();await page.getByRole('button',{name:'Cancel',exact:true}).click();check(state.machines.length===7,'Cancel removed the machine');await page.getByRole('button',{name:'Delete machine',exact:true}).click();await page.getByRole('button',{name:'Delete machine',exact:true}).click();await page.getByRole('heading',{name:'All machines',exact:true}).waitFor();check(state.machines.length===6,'Machine deletion failed');
     await page.goto(base+'/machines/02%3A00%3A00%3A00%3A00%3A01');await page.getByRole('heading',{name:'NAS',exact:true}).waitFor();await page.getByRole('button',{name:'Edit Plex',exact:true}).click();await page.keyboard.press('Escape');await page.locator('dialog').waitFor({state:'hidden'});
   }

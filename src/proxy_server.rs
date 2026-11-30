@@ -476,8 +476,11 @@ async fn scan_network_handler(Query(params): Query<HashMap<String, String>>) -> 
                 .collect::<Vec<_>>(),
         )),
         Err(e) => {
-            error!("Network scan failed: {}", e);
-            Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+            error!("Network scan failed: {e:#}");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("{e:#}") })),
+            ))
         }
     }
 }
