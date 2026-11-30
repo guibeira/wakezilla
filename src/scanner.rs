@@ -1,5 +1,6 @@
 use anyhow::Result;
 use serde::Serialize;
+pub use wakezilla_common::DiscoveredDevice;
 
 #[cfg(not(windows))]
 mod arp;
@@ -7,13 +8,6 @@ mod arp;
 mod hostname;
 #[cfg(not(windows))]
 mod lan;
-
-#[derive(Serialize, Debug, Clone)]
-pub struct DiscoveredDevice {
-    pub ip: String,
-    pub mac: String,
-    pub hostname: Option<String>,
-}
 
 #[derive(Serialize, Debug, Clone)]
 pub struct NetworkInterface {

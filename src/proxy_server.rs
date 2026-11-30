@@ -465,16 +465,7 @@ pub fn build_router(state: AppState) -> Router {
 async fn scan_network_handler(Query(params): Query<HashMap<String, String>>) -> impl IntoResponse {
     let interface = params.get("interface").map(|s| s.as_str());
     match scanner::NetworkInterface::scan_network_with_interface(interface).await {
-        Ok(devices) => Ok(Json(
-            devices
-                .into_iter()
-                .map(|d| wakezilla_common::DiscoveredDevice {
-                    ip: d.ip,
-                    mac: d.mac,
-                    hostname: d.hostname,
-                })
-                .collect::<Vec<_>>(),
-        )),
+        Ok(devices) => Ok(Json(devices)),
         Err(e) => {
             error!("Network scan failed: {e:#}");
             Err((

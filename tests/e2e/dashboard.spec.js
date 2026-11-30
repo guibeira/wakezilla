@@ -42,7 +42,10 @@ test('handles navigation, errors, settings and confirmed actions', async ({ page
     if (path === '/api/scan') {
       const iface = url.searchParams.get('interface');
       scanInterfaces.push(iface);
-      return send([{ ip: '192.168.1.90', mac: '02:00:00:00:00:90', hostname: iface ? 'Test discovery' : null }]);
+      return send([
+        { ip: '192.168.1.90', mac: '48:51:CF:00:00:90', hostname: iface ? 'Test discovery' : null, vendor: 'Intelbras' },
+        { ip: '192.168.1.91', mac: '02:00:00:00:00:91', hostname: null },
+      ]);
     }
     const match=path.match(/^\/api\/machines\/([^/]+)(.*)$/);
     if(match){
@@ -126,14 +129,17 @@ test('handles navigation, errors, settings and confirmed actions', async ({ page
     await page.locator('.all-machines .section-heading').getByRole('button',{name:'Add machine',exact:true}).click();
     const search = page.getByRole('button', { name: 'Find machines', exact: true });
     await search.click();
-    await expect(page.locator('.discover-card')).toContainText('Name unavailable');
-    await expect(page.locator('.discover-card')).toContainText('192.168.1.90');
+    const identified = page.locator('.discover-card').filter({hasText:'192.168.1.90'});
+    await expect(identified.locator('strong')).toHaveText('Intelbras');
+    await expect(identified).toContainText('MAC vendor');
+    await expect(page.locator('.discover-card').filter({hasText:'192.168.1.91'})).toContainText('Name unavailable');
     await page.locator('#register-interface').selectOption('eth-test');
     await search.click();
-    await expect(page.locator('.discover-card')).toContainText('Test discovery');
+    await expect(identified.locator('strong')).toHaveText('Test discovery');
+    await expect(identified).toContainText('MAC vendor · Intelbras');
     expect(scanInterfaces).toEqual([null, 'eth-test']);
-    await page.getByRole('button',{name:'Choose machine',exact:true}).click();
-    await expect(page.locator('#register-mac')).toHaveValue('02:00:00:00:00:90');
+    await identified.getByRole('button',{name:'Choose machine',exact:true}).click();
+    await expect(page.locator('#register-mac')).toHaveValue('48:51:CF:00:00:90');
     await expect(page.locator('#register-name')).toHaveValue('Test discovery');
     await page.getByRole('button',{name:'Back',exact:true}).click();
     await page.getByRole('button',{name:'Continue later',exact:true}).click();

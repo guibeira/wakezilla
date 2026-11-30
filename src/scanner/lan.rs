@@ -3,7 +3,8 @@ use anyhow::{bail, Context, Result};
 use futures_util::{stream, StreamExt};
 use ipnetwork::{IpNetwork, Ipv4Network};
 use pnet::datalink::{self, NetworkInterface as Interface};
-use std::collections::BTreeMap;
+use pnet::util::MacAddr;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
 fn subnets(ips: &[IpNetwork]) -> Vec<Ipv4Network> {
@@ -92,7 +93,10 @@ pub(super) async fn scan(name: Option<&str>) -> Result<Vec<DiscoveredDevice>> {
         for net in subnets(&iface.ips) {
             tracing::info!("Scanning {} on {}", net, iface.name);
             for (ip, peer_mac) in arp::discover(&iface, net, mac)? {
-                peers.insert(ip, (peer_mac, net.ip()));
+                let (_, addresses) = peers
+                    .entry(ip)
+                    .or_insert_with(|| (net.ip(), BTreeSet::new()));
+                addresses.insert(peer_mac);
             }
         }
         Ok(peers)
@@ -102,21 +106,84 @@ pub(super) async fn scan(name: Option<&str>) -> Result<Vec<DiscoveredDevice>> {
 
     // Ordered buffering keeps numeric IP order even when DNS replies arrive out of order.
     Ok(stream::iter(peers)
-        .map(|(ip, (mac, source))| async move {
-            DiscoveredDevice {
-                hostname: hostname::lookup(ip, source).await,
-                ip: ip.to_string(),
-                mac: mac.to_string().to_ascii_uppercase(),
-            }
-        })
+        .map(|(ip, (source, addresses))| devices_at_ip(ip, source, addresses))
         .buffered(32)
+        .flat_map(stream::iter)
         .collect()
         .await)
+}
+
+async fn devices_at_ip(
+    ip: Ipv4Addr,
+    source: Ipv4Addr,
+    addresses: BTreeSet<MacAddr>,
+) -> Vec<DiscoveredDevice> {
+    // A reverse lookup cannot identify which device owns a shared IP.
+    let mut hostname = if addresses.len() == 1 {
+        hostname::lookup(ip, source).await
+    } else {
+        None
+    };
+    addresses
+        .into_iter()
+        .map(|address| {
+            let mac = address.to_string().to_ascii_uppercase();
+            let vendor = if address.is_local() || !address.is_unicast() || address.is_zero() {
+                None
+            } else {
+                oui_data::lookup(&mac)
+                    .map(|entry| entry.organization())
+                    .filter(|org| {
+                        !org.is_empty()
+                            && !org.eq_ignore_ascii_case("Private")
+                            && !org.eq_ignore_ascii_case("IEEE Registration Authority")
+                    })
+                    .map(str::to_owned)
+            };
+            DiscoveredDevice {
+                ip: ip.to_string(),
+                mac,
+                hostname: hostname.take(),
+                vendor,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_ip_preserves_each_mac_and_its_registered_vendor() {
+        let addresses = [
+            "48:51:cf:00:00:01",
+            "50:8b:b9:00:00:02",
+            "bc:35:1e:00:00:03",
+            "e2:00:00:00:00:04",
+        ]
+        .map(|mac| mac.parse().unwrap());
+        let devices = devices_at_ip(
+            Ipv4Addr::new(192, 0, 2, 4),
+            Ipv4Addr::LOCALHOST,
+            addresses.into(),
+        )
+        .await;
+        let vendors: Vec<_> = devices
+            .iter()
+            .map(|device| device.vendor.as_deref())
+            .collect();
+        assert_eq!(
+            vendors,
+            [
+                Some("Intelbras"),
+                Some("Tuya Smart Inc."),
+                Some("Tuya Smart Inc."),
+                None
+            ]
+        );
+        assert!(devices.iter().all(|device| device.hostname.is_none()));
+    }
 
     #[test]
     fn scans_each_lan_once_even_with_a_host_only_alias_first() {

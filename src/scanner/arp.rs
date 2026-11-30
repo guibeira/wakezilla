@@ -6,12 +6,12 @@ use pnet::packet::arp::{ArpHardwareTypes, ArpOperations, ArpPacket, MutableArpPa
 use pnet::packet::ethernet::{EtherTypes, EthernetPacket, MutableEthernetPacket};
 use pnet::packet::{MutablePacket, Packet};
 use pnet::util::MacAddr;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-type Neighbors = BTreeMap<Ipv4Addr, MacAddr>;
+type Neighbors = BTreeSet<(Ipv4Addr, MacAddr)>;
 
 pub(super) fn discover(
     iface: &NetworkInterface,
@@ -61,7 +61,7 @@ pub(super) fn discover(
                 Ok(bytes) => {
                     if let Some((ip, peer_mac)) = arp_reply(bytes, net.ip(), mac) {
                         if is_peer(net, &iface.ips, ip) {
-                            neighbors.insert(ip, peer_mac);
+                            neighbors.insert((ip, peer_mac));
                         }
                     }
                 }
@@ -188,10 +188,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn neighbor_table_keeps_multiple_ips_per_mac_and_rejects_incomplete_entries() {
+    fn neighbor_table_keeps_distinct_ip_mac_pairs_and_rejects_incomplete_entries() {
         let lines = [
             "10.0.0.3 0x1 0x2 02:00:00:00:00:01 * lan",
             "10.0.0.2 0x1 0x6 02:00:00:00:00:01 * lan",
+            "10.0.0.2 0x1 0x2 02:00:00:00:00:02 * lan",
+            "10.0.0.2 0x1 0x2 02:00:00:00:00:02 * lan",
             "10.0.0.4 0x1 0x0 00:00:00:00:00:00 * lan",
             "10.0.0.5 0x1 0x2 02:00:00:00:00:01 * other",
         ];
@@ -201,10 +203,10 @@ mod tests {
             .collect();
         assert_eq!(
             neighbors
-                .keys()
-                .map(ToString::to_string)
+                .iter()
+                .map(|(ip, _)| ip.to_string())
                 .collect::<Vec<_>>(),
-            ["10.0.0.2", "10.0.0.3"]
+            ["10.0.0.2", "10.0.0.2", "10.0.0.3"]
         );
     }
 }
