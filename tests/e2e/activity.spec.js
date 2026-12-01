@@ -279,6 +279,13 @@ test('filters visits and maintains responsive tab layouts', async ({
         .evaluate((e) => e === document.activeElement),
       'Escape did not restore trigger focus',
     );
+    const menuToggle = page.getByRole('button', { name: 'Open navigation', exact: true });
+    if (await menuToggle.isVisible()) {
+      await menuToggle.click();
+      await expect(menuToggle).toHaveAttribute('aria-expanded', 'true');
+      await page.locator('#activity-service').press('Escape');
+      await expect(menuToggle).toHaveAttribute('aria-expanded', 'false');
+    }
     await page.locator('#activity-service').click();
     await page.waitForFunction(
       () =>

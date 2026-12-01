@@ -156,49 +156,270 @@ pub fn HomePage() -> impl IntoView {
     };
     view! {
         <div class="landscape" aria-hidden="true"></div>
-        <div class="app-shell dashboard-v2" data-onboarding-loading=move||onboarding_loading.get().to_string() data-pending-machine=move||state.onboarding.get().and_then(|progress|progress.pending_machine.map(|machine|machine.mac)).unwrap_or_default() class:setup-active=move||state.registration.get().is_some() on:keydown=move|e:web_sys::KeyboardEvent|{if e.key()=="Escape"{menu.set(false);}}>
+        <div
+            class="app-shell dashboard-v2"
+            data-onboarding-loading=move || onboarding_loading.get().to_string()
+            data-pending-machine=move || {
+                state
+                    .onboarding
+                    .get()
+                    .and_then(|progress| progress.pending_machine.map(|machine| machine.mac))
+                    .unwrap_or_default()
+            }
+            class:setup-active=move || state.registration.get().is_some()
+            on:keydown=move |e: web_sys::KeyboardEvent| {
+                if e.key() == "Escape" {
+                    menu.set(false);
+                }
+            }
+        >
             <header class="topbar">
-                <a class="brand" href="/" aria-label="Wakezilla home"><img src="/images/wakezilla.png" alt="" width="47" height="40"/><span>"wakezilla"<span class="brand-period">"."</span></span></a>
-                <div class="topbar-actions"><Show when=move||state.registration.get().is_none()><button class="icon-button mobile-menu-toggle" aria-label="Open navigation" aria-expanded=move||menu.get().to_string() on:click=move|_|menu.update(|m|*m= !*m)><Icon name="list"/></button></Show><button class="icon-button" id="theme-toggle" aria-label="Light theme" aria-pressed=move||light.get().to_string() title=move||if light.get(){"Use dark theme"}else{"Use light theme"} on:click=move|_|{light.update(|v|*v= !*v);browser::apply_theme(light.get_untracked());}>{move||view!{<Icon name=if light.get(){"moon"}else{"sun"}/>}}</button></div>
+                <a class="brand" href="/" aria-label="Wakezilla home">
+                    <img src="/images/wakezilla.png" alt="" width="47" height="40" />
+                    <span>"wakezilla"<span class="brand-period">"."</span></span>
+                </a>
+                <div class="topbar-actions">
+                    <Show when=move || state.registration.get().is_none()>
+                        <button
+                            class="icon-button mobile-menu-toggle"
+                            aria-label="Open navigation"
+                            aria-expanded=move || menu.get().to_string()
+                            on:click=move |_| menu.update(|m| *m = !*m)
+                        >
+                            <Icon name="list" />
+                        </button>
+                    </Show>
+                    <button
+                        class="icon-button"
+                        id="theme-toggle"
+                        aria-label="Light theme"
+                        aria-pressed=move || light.get().to_string()
+                        title=move || if light.get() { "Use dark theme" } else { "Use light theme" }
+                        on:click=move |_| {
+                            light.update(|v| *v = !*v);
+                            browser::apply_theme(light.get_untracked());
+                        }
+                    >
+                        {move || view! { <Icon name=if light.get() { "moon" } else { "sun" } /> }}
+                    </button>
+                </div>
             </header>
-            <Show when=move||!state.loading.get()&&state.error.get().is_none() fallback=move||view!{
-                <main class="startup-state"><Show when=move||state.loading.get() fallback=move||view!{<div class="glass empty-state" role="alert"><h1>"Could not load Wakezilla"</h1><p>{move||state.error.get()}</p><button class="button" on:click=move|_|state.refresh.update(|v|*v+=1)>"Try again"</button></div>}><p role="status">"Loading your space..."</p></Show></main>
-            }>
-                <Show when=move||state.registration.get().is_none() fallback=move||view!{<onboarding::Registration state/>}>
+            <Show
+                when=move || !state.loading.get() && state.error.get().is_none()
+                fallback=move || {
+                    view! {
+                        <main class="startup-state">
+                            <Show
+                                when=move || state.loading.get()
+                                fallback=move || {
+                                    view! {
+                                        <div class="glass empty-state" role="alert">
+                                            <h1>"Could not load Wakezilla"</h1>
+                                            <p>{move || state.error.get()}</p>
+                                            <button
+                                                class="button"
+                                                on:click=move |_| state.refresh.update(|v| *v += 1)
+                                            >
+                                                "Try again"
+                                            </button>
+                                        </div>
+                                    }
+                                }
+                            >
+                                <p role="status">"Loading your space..."</p>
+                            </Show>
+                        </main>
+                    }
+                }
+            >
+                <Show
+                    when=move || state.registration.get().is_none()
+                    fallback=move || view! { <onboarding::Registration state /> }
+                >
                     <main class="workspace">
-                        <Show when=move||menu.get()><button class="menu-scrim" aria-label="Close navigation" on:click=move|_|menu.set(false)></button></Show>
-                        <aside class="sidebar" class:menu-open=move||menu.get() aria-label="Main navigation">
-                            <nav class="global-navigation"><button class:active=move||state.route.get()==DashboardRoute::Services on:click=move|_|{menu.set(false);state.go(DashboardRoute::Services);}><Icon name="grid"/>"All services"</button><button class:active=move||state.route.get()==DashboardRoute::Machines on:click=move|_|{menu.set(false);state.go(DashboardRoute::Machines);}><Icon name="server"/>"All machines"</button></nav>
-                            <div class="sidebar-connection"><Icon name="network"/><span>"Connected to Wakezilla"</span></div>
+                        <Show when=move || menu.get()>
+                            <button
+                                class="menu-scrim"
+                                aria-label="Close navigation"
+                                on:click=move |_| menu.set(false)
+                            ></button>
+                        </Show>
+                        <aside
+                            class="sidebar"
+                            class:menu-open=move || menu.get()
+                            aria-label="Main navigation"
+                        >
+                            <nav class="global-navigation">
+                                <button
+                                    class:active=move || {
+                                        state.route.get() == DashboardRoute::Services
+                                    }
+                                    on:click=move |_| {
+                                        menu.set(false);
+                                        state.go(DashboardRoute::Services);
+                                    }
+                                >
+                                    <Icon name="grid" />
+                                    "All services"
+                                </button>
+                                <button
+                                    class:active=move || {
+                                        state.route.get() == DashboardRoute::Machines
+                                    }
+                                    on:click=move |_| {
+                                        menu.set(false);
+                                        state.go(DashboardRoute::Machines);
+                                    }
+                                >
+                                    <Icon name="server" />
+                                    "All machines"
+                                </button>
+                            </nav>
+                            <div class="sidebar-connection">
+                                <Icon name="network" />
+                                <span>"Connected to Wakezilla"</span>
+                            </div>
                         </aside>
                         <div class="main-content">
-                            <Show when=move||onboarding_error.get().is_some()><div class="pending-setup" role="alert"><span>{move||onboarding_error.get()}</span><button class="button" disabled=move||onboarding_loading.get() on:click=move|_|load_onboarding.run(())>"Retry setup status"</button></div></Show>
-                            <Show when=move||state.onboarding.get().is_some_and(|p|p.pending_machine.is_some())><div class="pending-setup"><Icon name="terminal"/><span>"A client setup is waiting to be completed."</span><button class="button" on:click=move|_|resume()>"Continue setup"<Icon name="arrow"/></button></div></Show>
-                            <Show when=move||state.discovery.get().is_none() fallback=move||state.discovery.get().map(|machine|view!{<services::ServicesPage state initial=machine start=true/>})>
-                                {move||match state.route.get(){
-                                    DashboardRoute::Services=>view!{<catalog::ServiceCatalog state/>}.into_any(),
-                                    DashboardRoute::Machines=>view!{<machine_page::MachineList state/>}.into_any(),
-                                    DashboardRoute::Machine{mac,tab}=>view!{<machine_page::MachinePage state mac tab/>}.into_any(),
+                            <Show when=move || onboarding_error.get().is_some()>
+                                <div class="pending-setup" role="alert">
+                                    <span>{move || onboarding_error.get()}</span>
+                                    <button
+                                        class="button"
+                                        disabled=move || onboarding_loading.get()
+                                        on:click=move |_| load_onboarding.run(())
+                                    >
+                                        "Retry setup status"
+                                    </button>
+                                </div>
+                            </Show>
+                            <Show when=move || {
+                                state.onboarding.get().is_some_and(|p| p.pending_machine.is_some())
+                            }>
+                                <div class="pending-setup">
+                                    <Icon name="terminal" />
+                                    <span>"A client setup is waiting to be completed."</span>
+                                    <button class="button" on:click=move |_| resume()>
+                                        "Continue setup"
+                                        <Icon name="arrow" />
+                                    </button>
+                                </div>
+                            </Show>
+                            <Show
+                                when=move || state.discovery.get().is_none()
+                                fallback=move || {
+                                    state
+                                        .discovery
+                                        .get()
+                                        .map(|machine| {
+                                            view! {
+                                                <services::ServicesPage state initial=machine start=true />
+                                            }
+                                        })
+                                }
+                            >
+                                {move || match state.route.get() {
+                                    DashboardRoute::Services => {
+                                        view! { <catalog::ServiceCatalog state /> }.into_any()
+                                    }
+                                    DashboardRoute::Machines => {
+                                        view! { <machine_page::MachineList state /> }.into_any()
+                                    }
+                                    DashboardRoute::Machine { mac, tab } => {
+                                        view! { <machine_page::MachinePage state mac tab /> }
+                                            .into_any()
+                                    }
                                 }}
                             </Show>
-                            <footer class="footer"><span>"Wakezilla · your services, within reach."</span></footer>
+                            <footer class="footer">
+                                <span>"Wakezilla · your services, within reach."</span>
+                            </footer>
                         </div>
                     </main>
                 </Show>
             </Show>
-            <dialog node_ref=dialog aria-labelledby="modal-title" data-view=move||match state.dialog.get(){Some(DialogView::Service{..})=>"service",_=>"detail"}
-                on:cancel=move|e:web_sys::Event|{e.prevent_default();state.dialog.set(None);}
-                on:close=move|_|state.dialog.set(None)
-                on:click=move|e|{if e.target().is_some_and(|t|t.dyn_ref::<web_sys::HtmlDialogElement>().is_some()){state.dialog.set(None);}}>
-                <div id="modal-content">{move||state.dialog.get().map(|v|match v{
-                    DialogView::Service{machine,service}=>view!{<catalog::ServiceEditor state machine=*machine original=service/>}.into_any(),
-                    DialogView::Shutdown{machine}=>{
-                        let machine=StoredValue::new(*machine);
-                        view!{<widgets::ModalHeader state title=Signal::derive(move||format!("Shut down {}?",machine.get_value().name)) subtitle="This machine's services will be unavailable after shutdown." eyebrow="POWER"/><div class="modal-actions"><button class="button" on:click=move|_|state.dialog.set(None)>"Cancel"</button><button class="button button-danger" on:click=move|_|{state.power(machine.get_value(),false);state.dialog.set(None);}>"Shut down"</button></div>}.into_any()
+            <dialog
+                node_ref=dialog
+                aria-labelledby="modal-title"
+                data-view=move || match state.dialog.get() {
+                    Some(DialogView::Service { .. }) => "service",
+                    _ => "detail",
+                }
+                on:cancel=move |e: web_sys::Event| {
+                    e.prevent_default();
+                    state.dialog.set(None);
+                }
+                on:close=move |_| state.dialog.set(None)
+                on:click=move |e| {
+                    if e
+                        .target()
+                        .is_some_and(|t| t.dyn_ref::<web_sys::HtmlDialogElement>().is_some())
+                    {
+                        state.dialog.set(None);
                     }
-                })}</div>
+                }
+            >
+                <div id="modal-content">
+                    {move || {
+                        state
+                            .dialog
+                            .get()
+                            .map(|v| match v {
+                                DialogView::Service { machine, service } => {
+                                    view! {
+                                        <catalog::ServiceEditor
+                                            state
+                                            machine=*machine
+                                            original=service
+                                        />
+                                    }
+                                        .into_any()
+                                }
+                                DialogView::Shutdown { machine } => {
+                                    let machine = StoredValue::new(*machine);
+                                    view! {
+                                        <widgets::ModalHeader
+                                            state
+                                            title=Signal::derive(move || {
+                                                format!("Shut down {}?", machine.get_value().name)
+                                            })
+                                            subtitle="This machine's services will be unavailable after shutdown."
+                                            eyebrow="POWER"
+                                        />
+                                        <div class="modal-actions">
+                                            <button
+                                                class="button"
+                                                on:click=move |_| state.dialog.set(None)
+                                            >
+                                                "Cancel"
+                                            </button>
+                                            <button
+                                                class="button button-danger"
+                                                on:click=move |_| {
+                                                    state.power(machine.get_value(), false);
+                                                    state.dialog.set(None);
+                                                }
+                                            >
+                                                "Shut down"
+                                            </button>
+                                        </div>
+                                    }
+                                        .into_any()
+                                }
+                            })
+                    }}
+                </div>
             </dialog>
-            <div class="toast" class:visible=move||state.toast.get().is_some() class:error-toast=move||state.toast.get().is_some_and(|(_,e)|e) role="status" aria-live="polite" aria-atomic="true">{move||state.toast.get().map(|(m,_)|m)}</div>
+            <div
+                class="toast"
+                class:visible=move || state.toast.get().is_some()
+                class:error-toast=move || state.toast.get().is_some_and(|(_, e)| e)
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+            >
+                {move || state.toast.get().map(|(m, _)| m)}
+            </div>
         </div>
     }
 }

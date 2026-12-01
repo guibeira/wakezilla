@@ -7,6 +7,7 @@ fn discovered_device_serialize() {
         ip: "192.168.1.1".to_string(),
         mac: "AA:BB:CC:DD:EE:FF".to_string(),
         hostname: Some("example.com".to_string()),
+        vendor: None,
     };
     let json = serde_json::to_string(&device).unwrap();
     assert!(json.contains("\"ip\":\"192.168.1.1\""));
@@ -33,6 +34,7 @@ async fn hostname_lookup_integration() {
         ip: "127.0.0.1".to_string(), // localhost
         mac: "00:00:00:00:00:00".to_string(),
         hostname: None,
+        vendor: None,
     }];
 
     let lookups = devices.into_iter().map(|mut device| {

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 pub use wakezilla_common::discovery::*;
 
@@ -6,6 +7,48 @@ pub use wakezilla_common::{
     AccessHistory, DiscoveredDevice, Machine, MachineType, NetworkInterface, PortForward,
     ServiceAccessHistory, ServiceVisit, ShutdownSetup, ShutdownSetupStatus, UpdateMachinePayload,
 };
+
+#[derive(Clone)]
+pub struct DiscoveredMachine {
+    pub primary: DiscoveredDevice,
+    pub other_ips: Vec<String>,
+}
+
+impl DiscoveredMachine {
+    pub fn ips(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.primary.ip).chain(&self.other_ips)
+    }
+}
+
+pub fn group_discovered_machines(devices: Vec<DiscoveredDevice>) -> Vec<DiscoveredMachine> {
+    let mut machines: Vec<DiscoveredMachine> = Vec::new();
+    let mut by_mac = HashMap::new();
+    // The scanner returns rows in numeric IP order. Keep that order for cards and addresses.
+    for device in devices {
+        match by_mac.entry(device.mac.replace('-', ":").to_ascii_uppercase()) {
+            Entry::Vacant(entry) => {
+                entry.insert(machines.len());
+                machines.push(DiscoveredMachine {
+                    primary: device,
+                    other_ips: Vec::new(),
+                });
+            }
+            Entry::Occupied(entry) => {
+                let machine = &mut machines[*entry.get()];
+                if !machine.ips().any(|ip| ip == &device.ip) {
+                    machine.other_ips.push(device.ip);
+                }
+                if machine.primary.hostname.is_none() {
+                    machine.primary.hostname = device.hostname;
+                }
+                if machine.primary.vendor.is_none() {
+                    machine.primary.vendor = device.vendor;
+                }
+            }
+        }
+    }
+    machines
+}
 
 pub fn validate_machine_form(machine: &Machine) -> HashMap<String, Vec<String>> {
     let mut errors = HashMap::new();

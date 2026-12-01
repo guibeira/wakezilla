@@ -122,7 +122,10 @@ gtk = { version = "0.18.2", optional = true }
 windows-service = "0.8.1"
 
 [target.'cfg(not(windows))'.dependencies]
+oui-data = "0.2.4"
 pnet = "0.34.0"
+simple-dns = "0.13"
+socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

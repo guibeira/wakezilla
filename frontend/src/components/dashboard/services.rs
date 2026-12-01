@@ -98,9 +98,21 @@ fn http_status(status: Option<u16>) -> String {
 #[component]
 fn ServiceAddress(url: String, protocol: ServiceProtocol) -> impl IntoView {
     if protocol == ServiceProtocol::Tcp {
-        view! {<code>{url}</code>}.into_any()
+        view! { <code>{url}</code> }.into_any()
     } else {
-        view! {<a class="discovery-service-link" href=url.clone() target="_blank" rel="noopener noreferrer" aria-label=format!("Open service at {url} in a new tab")><code>{url.clone()}</code><Icon name="external"/></a>}.into_any()
+        view! {
+            <a
+                class="discovery-service-link"
+                href=url.clone()
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label=format!("Open service at {url} in a new tab")
+            >
+                <code>{url.clone()}</code>
+                <Icon name="external" />
+            </a>
+        }
+        .into_any()
     }
 }
 
@@ -386,21 +398,99 @@ pub fn ServicesPage(
     let busy = Signal::derive(move || pending.get() || restoring.get());
     view! {
         <section class="discovery-page" lang="en" aria-labelledby="services-title">
-            <button class="discovery-back" on:click=move |_| state.discovery.set(None)><Icon name="arrow"/>"Machine dashboard"</button>
+            <button class="discovery-back" on:click=move |_| state.discovery.set(None)>
+                <Icon name="arrow" />
+                "Machine dashboard"
+            </button>
             <p class="eyebrow">"SERVICE DISCOVERY"</p>
-            <h1 class="discovery-title" id="services-title" node_ref=title tabindex="-1">{move || if phase.get() == Phase::Saved { "Your services are ready." } else { "Find what is running." }}</h1>
+            <h1 class="discovery-title" id="services-title" node_ref=title tabindex="-1">
+                {move || {
+                    if phase.get() == Phase::Saved {
+                        "Your services are ready."
+                    } else {
+                        "Find what is running."
+                    }
+                }}
+            </h1>
             <p class="discovery-subtitle">"Find and organize a machine’s services."</p>
-            <div class="glass discovery-client"><super::catalog::MachineGlyph state mac=mac.get_value()/><div><strong>{move || machine.get().name}</strong><code>{move || machine.get().ip}</code></div><span class="discovery-client-label">"Client"</span></div>
-            <ErrorMessage message=error.into()/>
+            <div class="glass discovery-client">
+                <super::catalog::MachineGlyph state mac=mac.get_value() />
+                <div>
+                    <strong>{move || machine.get().name}</strong>
+                    <code>{move || machine.get().ip}</code>
+                </div>
+                <span class="discovery-client-label">"Client"</span>
+            </div>
+            <ErrorMessage message=error.into() />
             {move || match phase.get() {
-                Phase::Entry => view! { <SavedServices state machine on_search=configure disabled=busy added=None/> }.into_any(),
-                Phase::Saved => view! { <SavedServices state machine on_search=configure disabled=busy added=Some(added.get())/> }.into_any(),
-                Phase::Configure => view! { <SearchConfiguration mode ports insecure busy on_start=start on_back=Callback::new(move |()| state.discovery.set(None))/> }.into_any(),
-                Phase::Running => view! { <SearchProgress job busy on_cancel=cancel/> }.into_any(),
-                Phase::Review => job.get().map(|scan| view! { <SearchReview scan drafts selected busy on_search=configure on_save=save on_details=Callback::new(move |draft| editing.set(Some(draft)))/> }).into_any(),
+                Phase::Entry => {
+                    view! {
+                        <SavedServices state machine on_search=configure disabled=busy added=None />
+                    }
+                        .into_any()
+                }
+                Phase::Saved => {
+                    view! {
+                        <SavedServices
+                            state
+                            machine
+                            on_search=configure
+                            disabled=busy
+                            added=Some(added.get())
+                        />
+                    }
+                        .into_any()
+                }
+                Phase::Configure => {
+                    view! {
+                        <SearchConfiguration
+                            mode
+                            ports
+                            insecure
+                            busy
+                            on_start=start
+                            on_back=Callback::new(move |()| state.discovery.set(None))
+                        />
+                    }
+                        .into_any()
+                }
+                Phase::Running => view! { <SearchProgress job busy on_cancel=cancel /> }.into_any(),
+                Phase::Review => {
+                    job.get()
+                        .map(|scan| {
+                            view! {
+                                <SearchReview
+                                    scan
+                                    drafts
+                                    selected
+                                    busy
+                                    on_search=configure
+                                    on_save=save
+                                    on_details=Callback::new(move |draft| editing.set(Some(draft)))
+                                />
+                            }
+                        })
+                        .into_any()
+                }
             }}
-            <Show when=move || restoring.get()><p class="services-empty" role="status">"Loading the latest scan for this machine…"</p></Show>
-            {move || editing.get().map(|draft| view! { <ServiceDetails draft ip=machine.get_untracked().ip on_close=Callback::new(move |()| editing.set(None))/> })}
+            <Show when=move || restoring.get()>
+                <p class="services-empty" role="status">
+                    "Loading the latest scan for this machine…"
+                </p>
+            </Show>
+            {move || {
+                editing
+                    .get()
+                    .map(|draft| {
+                        view! {
+                            <ServiceDetails
+                                draft
+                                ip=machine.get_untracked().ip
+                                on_close=Callback::new(move |()| editing.set(None))
+                            />
+                        }
+                    })
+            }}
         </section>
     }
 }
@@ -414,16 +504,62 @@ fn SavedServices(
     added: Option<usize>,
 ) -> impl IntoView {
     view! {
-        {added.map(|count| view!{<div class="glass discovery-success" role="status"><Icon name="check"/><div><strong>{if count==0{"The services were already configured.".to_owned()}else{quantity(count,"service added to the machine.","services added to the machine.")}}</strong><p>"The selected services are ready in your dashboard."</p></div></div>})}
-        <fieldset disabled=move||disabled.get()><super::catalog::ServiceCatalog state mac=machine.get_untracked().mac on_search/></fieldset>
+        {added
+            .map(|count| {
+                view! {
+                    <div class="glass discovery-success" role="status">
+                        <Icon name="check" />
+                        <div>
+                            <strong>
+                                {if count == 0 {
+                                    "The services were already configured.".to_owned()
+                                } else {
+                                    quantity(
+                                        count,
+                                        "service added to the machine.",
+                                        "services added to the machine.",
+                                    )
+                                }}
+                            </strong>
+                            <p>"The selected services are ready in your dashboard."</p>
+                        </div>
+                    </div>
+                }
+            })}
+        <fieldset disabled=move || disabled.get()>
+            <super::catalog::ServiceCatalog state mac=machine.get_untracked().mac on_search />
+        </fieldset>
     }
 }
 
 #[component]
 fn SearchSteps(active: usize) -> impl IntoView {
-    view! { <ol class="discovery-steps" aria-label="Scan steps">{["Configure", "Scan", "Review"].into_iter().enumerate().map(|(i, label)| view! {
-        <li class:current=i==active class:done=i<active aria-current=if i==active { Some("step") } else { None }><span>{if i<active { view! { <Icon name="check"/> }.into_any() } else { (i+1).to_string().into_any() }}</span>{label}</li>
-    }).collect_view()}</ol> }
+    view! {
+        <ol class="discovery-steps" aria-label="Scan steps">
+            {["Configure", "Scan", "Review"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| {
+                    view! {
+                        <li
+                            class:current=i == active
+                            class:done=i < active
+                            aria-current=if i == active { Some("step") } else { None }
+                        >
+                            <span>
+                                {if i < active {
+                                    view! { <Icon name="check" /> }.into_any()
+                                } else {
+                                    (i + 1).to_string().into_any()
+                                }}
+                            </span>
+                            {label}
+                        </li>
+                    }
+                })
+                .collect_view()}
+        </ol>
+    }
 }
 
 #[component]
@@ -436,17 +572,134 @@ fn SearchConfiguration(
     on_back: Callback<()>,
 ) -> impl IntoView {
     view! {
-        <SearchSteps active=0/>
-        <form class="discovery-config-form" on:submit=move |event: web_sys::SubmitEvent| { event.prevent_default(); on_start.run(()); }>
-            <div class="discovery-config-grid"><fieldset class="glass discovery-config" disabled=move || busy.get()><legend class="visually-hidden">"Port configuration"</legend><h2>"Where do you want to scan?"</h2><p>"The target is this machine’s saved IP address."</p>
-                {[(ServicePortMode::All,"All ports","Ports 1 to 65535. This scan may take longer."), (ServicePortMode::Custom,"Custom ports","Enter comma-separated ports or a range.")].into_iter().map(move |(value,label,description)| view! {
-                    <label class="discovery-port-option" class:selected=move || mode.get()==value><input type="radio" name="service-port-mode" value=format!("{value:?}") prop:checked=move || mode.get()==value on:change=move |_| mode.set(value)/><span><strong>{label}</strong><small>{description}</small></span></label>
-                }).collect_view()}
-                <Show when=move || mode.get()==ServicePortMode::Custom><div class="field discovery-custom-ports"><label for="discovery-ports">"Ports and ranges"</label><input id="discovery-ports" placeholder="80, 443, 3000, 8000–8100" required maxlength="4096" prop:value=move || ports.get() on:input=move |event| ports.set(event_target_value(&event))/></div></Show>
-                <p class="discovery-help"><Icon name="lock"/>"Check TCP ports, then try HTTP and HTTPS for service details."</p>
-                <label class="checkbox-field discovery-tls-option"><input type="checkbox" prop:checked=move || insecure.get() on:change=move |event| insecure.set(event_target_checked(&event))/><span>"Allow unverified local certificates for this scan."<small>"Use this option for self-signed certificates. The browser still checks the certificate when you open the service."</small></span></label>
-            </fieldset><aside class="glass discovery-explanation"><h2>"From port to service."</h2><p>"One scan, three checks."</p>{[("scan","Find open TCP ports","Checks if the machine accepts a connection."),("globe","Try HTTP and HTTPS","Requests page data when available."),("search","Collect service details","Reads the title, description, and favicon.")].into_iter().map(|(icon,title,detail)| view! { <div><span class="discovery-app-icon"><Icon name=icon/></span><span><strong>{title}</strong><small>{detail}</small></span></div> }).collect_view()}<p class="discovery-explanation-note">"Choose what to save when the scan finishes."</p></aside></div>
-            <div class="discovery-actions"><button type="button" class="button" disabled=move || busy.get() on:click=move |_| on_back.run(())>"Back"</button><button class="button button-primary" type="submit" disabled=move || busy.get()><Icon name="scan"/>{move || if busy.get() { "Starting…" } else { "Start scan" }}</button></div>
+        <SearchSteps active=0 />
+        <form
+            class="discovery-config-form"
+            on:submit=move |event: web_sys::SubmitEvent| {
+                event.prevent_default();
+                on_start.run(());
+            }
+        >
+            <div class="discovery-config-grid">
+                <fieldset class="glass discovery-config" disabled=move || busy.get()>
+                    <legend class="visually-hidden">"Port configuration"</legend>
+                    <h2>"Where do you want to scan?"</h2>
+                    <p>"The target is this machine’s saved IP address."</p>
+                    {[
+                        (
+                            ServicePortMode::All,
+                            "All ports",
+                            "Ports 1 to 65535. This scan may take longer.",
+                        ),
+                        (
+                            ServicePortMode::Custom,
+                            "Custom ports",
+                            "Enter comma-separated ports or a range.",
+                        ),
+                    ]
+                        .into_iter()
+                        .map(move |(value, label, description)| {
+                            view! {
+                                <label
+                                    class="discovery-port-option"
+                                    class:selected=move || mode.get() == value
+                                >
+                                    <input
+                                        type="radio"
+                                        name="service-port-mode"
+                                        value=format!("{value:?}")
+                                        prop:checked=move || mode.get() == value
+                                        on:change=move |_| mode.set(value)
+                                    />
+                                    <span>
+                                        <strong>{label}</strong>
+                                        <small>{description}</small>
+                                    </span>
+                                </label>
+                            }
+                        })
+                        .collect_view()}
+                    <Show when=move || mode.get() == ServicePortMode::Custom>
+                        <div class="field discovery-custom-ports">
+                            <label for="discovery-ports">"Ports and ranges"</label>
+                            <input
+                                id="discovery-ports"
+                                placeholder="80, 443, 3000, 8000–8100"
+                                required
+                                maxlength="4096"
+                                prop:value=move || ports.get()
+                                on:input=move |event| ports.set(event_target_value(&event))
+                            />
+                        </div>
+                    </Show>
+                    <p class="discovery-help">
+                        <Icon name="lock" />
+                        "Check TCP ports, then try HTTP and HTTPS for service details."
+                    </p>
+                    <label class="checkbox-field discovery-tls-option">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || insecure.get()
+                            on:change=move |event| insecure.set(event_target_checked(&event))
+                        />
+                        <span>
+                            "Allow unverified local certificates for this scan."
+                            <small>
+                                "Use this option for self-signed certificates. The browser still checks the certificate when you open the service."
+                            </small>
+                        </span>
+                    </label>
+                </fieldset>
+                <aside class="glass discovery-explanation">
+                    <h2>"From port to service."</h2>
+                    <p>"One scan, three checks."</p>
+                    {[
+                        (
+                            "scan",
+                            "Find open TCP ports",
+                            "Checks if the machine accepts a connection.",
+                        ),
+                        ("globe", "Try HTTP and HTTPS", "Requests page data when available."),
+                        (
+                            "search",
+                            "Collect service details",
+                            "Reads the title, description, and favicon.",
+                        ),
+                    ]
+                        .into_iter()
+                        .map(|(icon, title, detail)| {
+                            view! {
+                                <div>
+                                    <span class="discovery-app-icon">
+                                        <Icon name=icon />
+                                    </span>
+                                    <span>
+                                        <strong>{title}</strong>
+                                        <small>{detail}</small>
+                                    </span>
+                                </div>
+                            }
+                        })
+                        .collect_view()}
+                    <p class="discovery-explanation-note">
+                        "Choose what to save when the scan finishes."
+                    </p>
+                </aside>
+            </div>
+            <div class="discovery-actions">
+                <button
+                    type="button"
+                    class="button"
+                    disabled=move || busy.get()
+                    on:click=move |_| on_back.run(())
+                >
+                    "Back"
+                </button>
+                <button class="button button-primary" type="submit" disabled=move || busy.get()>
+                    <Icon name="scan" />
+                    {move || if busy.get() { "Starting…" } else { "Start scan" }}
+                </button>
+            </div>
         </form>
     }
 }
@@ -491,11 +744,127 @@ fn SearchProgress(
         })
     });
     view! {
-        <SearchSteps active=1/>
-        <div class="glass discovery-progress" role="status" aria-live="polite"><div><span class="discovery-app-icon"><Icon name="scan"/></span><span><h2>{move || if progress.get().2 { "Stopping the scan…" } else { "Scanning the machine for services…" }}</h2><p>{move || job.with(|scan| scan.as_ref().map(|s| format!("Checking ports on {}.", s.machine_ip)))}</p></span></div><div class="discovery-progress-count"><span>{move || { let (checked,total,_) = progress.get(); format!("{checked} of {total} ports checked") }}</span><strong>{move || format!("{}%",percent())}</strong></div><progress value=move || progress.get().0 max=move || progress.get().1 aria-label="Ports checked"></progress><p>"Results appear during the scan."</p></div>
-        <div class="discovery-stats">{[(checked,"Ports checked"),(responses,"Open TCP ports"),(identified,"Services identified")].into_iter().map(|(count,label)| view! { <div class="glass"><strong>{move || count.get()}</strong><span>{label}</span></div> }).collect_view()}</div>
-        <Show when=move || job.with(|scan| scan.as_ref().is_some_and(|s| !s.results.is_empty()))><div class="glass discovery-live"><p class="small-label">"JUST FOUND"</p><div>{move || job.with(|scan| scan.as_ref().map(|scan| scan.results.iter().take(6).map(|r| view! { <span><ServiceFavicon src=r.favicon_url.clone() fallback=service_icon(r.service_kind.as_deref(),r.protocol) known=wakezilla_common::known_service_icon(r.service_kind.as_deref(),r.target_port)/>{r.suggested_name.clone().unwrap_or_else(|| format!("{} service :{}", if r.protocol==ServiceProtocol::Tcp {"TCP"} else {"HTTP"}, r.target_port))}</span> }).collect_view()))}</div></div></Show>
-        <div class="discovery-actions"><p>"Stop the scan to review the available results."</p><button class="button" disabled=move || busy.get() || progress.get().2 on:click=move |_| on_cancel.run(())><Icon name="close"/>"Stop scan"</button></div>
+        <SearchSteps active=1 />
+        <div class="glass discovery-progress" role="status" aria-live="polite">
+            <div>
+                <span class="discovery-app-icon">
+                    <Icon name="scan" />
+                </span>
+                <span>
+                    <h2>
+                        {move || {
+                            if progress.get().2 {
+                                "Stopping the scan…"
+                            } else {
+                                "Scanning the machine for services…"
+                            }
+                        }}
+                    </h2>
+                    <p>
+                        {move || {
+                            job
+                                .with(|scan| {
+                                    scan
+                                        .as_ref()
+                                        .map(|s| format!("Checking ports on {}.", s.machine_ip))
+                                })
+                        }}
+                    </p>
+                </span>
+            </div>
+            <div class="discovery-progress-count">
+                <span>
+                    {move || {
+                        let (checked, total, _) = progress.get();
+                        format!("{checked} of {total} ports checked")
+                    }}
+                </span>
+                <strong>{move || format!("{}%", percent())}</strong>
+            </div>
+            <progress
+                value=move || progress.get().0
+                max=move || progress.get().1
+                aria-label="Ports checked"
+            ></progress>
+            <p>"Results appear during the scan."</p>
+        </div>
+        <div class="discovery-stats">
+            {[
+                (checked, "Ports checked"),
+                (responses, "Open TCP ports"),
+                (identified, "Services identified"),
+            ]
+                .into_iter()
+                .map(|(count, label)| {
+                    view! {
+                        <div class="glass">
+                            <strong>{move || count.get()}</strong>
+                            <span>{label}</span>
+                        </div>
+                    }
+                })
+                .collect_view()}
+        </div>
+        <Show when=move || job.with(|scan| scan.as_ref().is_some_and(|s| !s.results.is_empty()))>
+            <div class="glass discovery-live">
+                <p class="small-label">"JUST FOUND"</p>
+                <div>
+                    {move || {
+                        job
+                            .with(|scan| {
+                                scan
+                                    .as_ref()
+                                    .map(|scan| {
+                                        scan
+                                            .results
+                                            .iter()
+                                            .take(6)
+                                            .map(|r| {
+                                                view! {
+                                                    <span>
+                                                        <ServiceFavicon
+                                                            src=r.favicon_url.clone()
+                                                            fallback=service_icon(r.service_kind.as_deref(), r.protocol)
+                                                            known=wakezilla_common::known_service_icon(
+                                                                r.service_kind.as_deref(),
+                                                                r.target_port,
+                                                            )
+                                                        />
+                                                        {r
+                                                            .suggested_name
+                                                            .clone()
+                                                            .unwrap_or_else(|| {
+                                                                format!(
+                                                                    "{} service :{}",
+                                                                    if r.protocol == ServiceProtocol::Tcp {
+                                                                        "TCP"
+                                                                    } else {
+                                                                        "HTTP"
+                                                                    },
+                                                                    r.target_port,
+                                                                )
+                                                            })}
+                                                    </span>
+                                                }
+                                            })
+                                            .collect_view()
+                                    })
+                            })
+                    }}
+                </div>
+            </div>
+        </Show>
+        <div class="discovery-actions">
+            <p>"Stop the scan to review the available results."</p>
+            <button
+                class="button"
+                disabled=move || busy.get() || progress.get().2
+                on:click=move |_| on_cancel.run(())
+            >
+                <Icon name="close" />
+                "Stop scan"
+            </button>
+        </div>
     }
 }
 
@@ -530,13 +899,165 @@ fn SearchReview(
     };
     let ip = StoredValue::new(scan.machine_ip.clone());
     view! {
-        <SearchSteps active=2/>
-        {scan.message.map(|message| view! { <p class="discovery-warning" role="status">{message}</p> })}
-        <div class="glass discovery-result-summary" role="status"><Icon name="check"/><div><strong>{status_label}</strong><p>{format!("{} of {} ports checked · {} open TCP ports", scan.checked_ports, scan.total_ports, scan.results.len())}</p></div><div class="discovery-result-badges"><span class="discovery-badge positive">{quantity(identified, "identified", "identified")}</span><span class="discovery-badge warning">{quantity(unknown, "unknown", "unknown")}</span><span class="discovery-badge">{quantity(configured, "already saved", "already saved")}</span></div></div>
-        <Show when=move || no_results><div class="glass discovery-no-results"><span class="discovery-app-icon"><Icon name="search"/></span><h2>{if scan.state==ServiceScanState::Failed { "Could not complete the scan." } else if scan.state==ServiceScanState::Cancelled { "Scan stopped without results." } else { "No open TCP ports found." }}</h2><p>"None of the checked TCP ports accepted a connection. Try other ports or check that the machine is on."</p><button class="button button-primary" on:click=move |_| on_search.run(())>"Change ports"</button></div></Show>
-        <Show when=move || !no_results><form class="discovery-review-form" on:submit=move |event: web_sys::SubmitEvent| { event.prevent_default(); on_save.run(()); }><div class="glass discovery-results"><table><thead><tr><th><span class="visually-hidden">"Selection"</span></th><th>"Service"</th><th>"Machine address"</th><th>"Response"</th><th>"Local port"</th><th><span class="visually-hidden">"Details"</span></th></tr></thead><tbody><For each=move || drafts.get() key=|d| d.result.id.clone() children=move |draft| view! { <ResultRow draft ip=ip.get_value() busy on_details/> }/></tbody></table></div><div class="discovery-actions"><div><strong>{move || quantity(selected.get(), "service selected", "services selected")}</strong><p>"Existing services will be kept."</p></div><div><button class="button" type="button" disabled=move || busy.get() on:click=move |_| on_search.run(())><Icon name="refresh"/>"New scan"</button><button class="button button-primary" type="submit" disabled=move || busy.get() || selected.get()==0><Icon name="plus"/>{move || if busy.get() { "Adding…".into() } else { format!("Add {}", quantity(selected.get(), "service", "services")) }}</button></div></div></form></Show>
-        <Show when=move || { tls_errors > 0 }><p class="discovery-warning"><Icon name="lock"/>{format!("{} ports accepted TCP but could not verify HTTPS. They are listed as TCP. Review the certificate options to retry HTTPS.", tls_errors)}</p></Show>
-        <Show when=move || has_issues><details class="discovery-issues"><summary>"Connection details"</summary><ul>{scan.issues.iter().map(|issue| view! { <li>{format!("Port {}: {}", issue.target_port, issue.message)}</li> }).collect_view()}</ul></details></Show>
+        <SearchSteps active=2 />
+        {scan
+            .message
+            .map(|message| {
+                view! {
+                    <p class="discovery-warning" role="status">
+                        {message}
+                    </p>
+                }
+            })}
+        <div class="glass discovery-result-summary" role="status">
+            <Icon name="check" />
+            <div>
+                <strong>{status_label}</strong>
+                <p>
+                    {format!(
+                        "{} of {} ports checked · {} open TCP ports",
+                        scan.checked_ports,
+                        scan.total_ports,
+                        scan.results.len(),
+                    )}
+                </p>
+            </div>
+            <div class="discovery-result-badges">
+                <span class="discovery-badge positive">
+                    {quantity(identified, "identified", "identified")}
+                </span>
+                <span class="discovery-badge warning">
+                    {quantity(unknown, "unknown", "unknown")}
+                </span>
+                <span class="discovery-badge">
+                    {quantity(configured, "already saved", "already saved")}
+                </span>
+            </div>
+        </div>
+        <Show when=move || no_results>
+            <div class="glass discovery-no-results">
+                <span class="discovery-app-icon">
+                    <Icon name="search" />
+                </span>
+                <h2>
+                    {if scan.state == ServiceScanState::Failed {
+                        "Could not complete the scan."
+                    } else if scan.state == ServiceScanState::Cancelled {
+                        "Scan stopped without results."
+                    } else {
+                        "No open TCP ports found."
+                    }}
+                </h2>
+                <p>
+                    "None of the checked TCP ports accepted a connection. Try other ports or check that the machine is on."
+                </p>
+                <button class="button button-primary" on:click=move |_| on_search.run(())>
+                    "Change ports"
+                </button>
+            </div>
+        </Show>
+        <Show when=move || !no_results>
+            <form
+                class="discovery-review-form"
+                on:submit=move |event: web_sys::SubmitEvent| {
+                    event.prevent_default();
+                    on_save.run(());
+                }
+            >
+                <div class="glass discovery-results">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>
+                                    <span class="visually-hidden">"Selection"</span>
+                                </th>
+                                <th>"Service"</th>
+                                <th>"Machine address"</th>
+                                <th>"Response"</th>
+                                <th>"Local port"</th>
+                                <th>
+                                    <span class="visually-hidden">"Details"</span>
+                                </th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <For
+                                each=move || drafts.get()
+                                key=|d| d.result.id.clone()
+                                children=move |draft| {
+                                    view! { <ResultRow draft ip=ip.get_value() busy on_details /> }
+                                }
+                            />
+                        </tbody>
+                    </table>
+                </div>
+                <div class="discovery-actions">
+                    <div>
+                        <strong>
+                            {move || quantity(
+                                selected.get(),
+                                "service selected",
+                                "services selected",
+                            )}
+                        </strong>
+                        <p>"Existing services will be kept."</p>
+                    </div>
+                    <div>
+                        <button
+                            class="button"
+                            type="button"
+                            disabled=move || busy.get()
+                            on:click=move |_| on_search.run(())
+                        >
+                            <Icon name="refresh" />
+                            "New scan"
+                        </button>
+                        <button
+                            class="button button-primary"
+                            type="submit"
+                            disabled=move || busy.get() || selected.get() == 0
+                        >
+                            <Icon name="plus" />
+                            {move || {
+                                if busy.get() {
+                                    "Adding…".into()
+                                } else {
+                                    format!(
+                                        "Add {}",
+                                        quantity(selected.get(), "service", "services"),
+                                    )
+                                }
+                            }}
+                        </button>
+                    </div>
+                </div>
+            </form>
+        </Show>
+        <Show when=move || { tls_errors > 0 }>
+            <p class="discovery-warning">
+                <Icon name="lock" />
+                {format!(
+                    "{} ports accepted TCP but could not verify HTTPS. They are listed as TCP. Review the certificate options to retry HTTPS.",
+                    tls_errors,
+                )}
+            </p>
+        </Show>
+        <Show when=move || has_issues>
+            <details class="discovery-issues">
+                <summary>"Connection details"</summary>
+                <ul>
+                    {scan
+                        .issues
+                        .iter()
+                        .map(|issue| {
+                            view! {
+                                <li>{format!("Port {}: {}", issue.target_port, issue.message)}</li>
+                            }
+                        })
+                        .collect_view()}
+                </ul>
+            </details>
+        </Show>
     }
 }
 
@@ -561,32 +1082,96 @@ fn ResultRow(
     }));
     let input_id = format!("local-{}", result.id.replace(':', "-"));
     let local_label = format!("Local port for {}", initial_name.get_value());
-    view! { <tr class:unknown=unknown&&!existing class:configured=existing>
-        <td class="result-select"><input type="checkbox" aria-label=format!("Select {} on port {}", initial_name.get_value(),result.target_port) disabled=move || existing || busy.get() prop:checked=move || draft.with_value(|d| d.selected.get()) on:change=move |event| draft.with_value(|d| d.selected.set(event_target_checked(&event)))/></td>
-        <td class="result-name">
-            <span class="discovery-app-icon">
-                <ServiceFavicon
-                    src=result.favicon_url.clone()
-                    fallback=service_icon(result.service_kind.as_deref(), result.protocol)
-                    known=wakezilla_common::known_service_icon(result.service_kind.as_deref(), result.target_port)
+    view! {
+        <tr class:unknown=unknown && !existing class:configured=existing>
+            <td class="result-select">
+                <input
+                    type="checkbox"
+                    aria-label=format!(
+                        "Select {} on port {}",
+                        initial_name.get_value(),
+                        result.target_port,
+                    )
+                    disabled=move || existing || busy.get()
+                    prop:checked=move || draft.with_value(|d| d.selected.get())
+                    on:change=move |event| {
+                        draft.with_value(|d| d.selected.set(event_target_checked(&event)))
+                    }
                 />
-            </span>
-            <div>
-                <strong>{move || draft.with_value(|draft| draft.name.get())}</strong>
-                {move || {
-                    let text = draft.with_value(|draft| draft.description.get());
-                    view! { <ServiceDescription text=Some(text) /> }
-                }}
-                <Show when=move || existing>
-                    <small class="result-configured">"Already saved"</small>
-                </Show>
-            </div>
-        </td>
-        <td class="result-address"><ServiceAddress url protocol=result.protocol/>{result.certificate_unverified.then(|| view! { <small class="discovery-certificate">"Unverified certificate"</small> })}</td>
-        <td class="result-http"><span class="discovery-badge" class:warning={result.http_status.is_some_and(|status|status>=400)}>{http_status(result.http_status)}</span></td>
-        <td class="result-port"><label class="visually-hidden" for=input_id.clone()>{local_label.clone()}</label><input id=input_id aria-label=local_label type="number" min="1" max="65535" required disabled=move || existing || busy.get() || !draft.with_value(|d| d.selected.get()) prop:value=move || draft.with_value(|d| d.local_port.get()) on:input=move |event| draft.with_value(|d| d.local_port.set(event_target_value(&event)))/></td>
-        <td class="result-details"><button type="button" class="icon-button" aria-label=format!("Details for port {}", result.target_port) disabled=move || busy.get() on:click=move |_| on_details.run(draft.get_value())><Icon name="chevron"/></button></td>
-    </tr> }
+            </td>
+            <td class="result-name">
+                <span class="discovery-app-icon">
+                    <ServiceFavicon
+                        src=result.favicon_url.clone()
+                        fallback=service_icon(result.service_kind.as_deref(), result.protocol)
+                        known=wakezilla_common::known_service_icon(
+                            result.service_kind.as_deref(),
+                            result.target_port,
+                        )
+                    />
+                </span>
+                <div>
+                    <strong>{move || draft.with_value(|draft| draft.name.get())}</strong>
+                    {move || {
+                        let text = draft.with_value(|draft| draft.description.get());
+                        view! { <ServiceDescription text=Some(text) /> }
+                    }}
+                    <Show when=move || existing>
+                        <small class="result-configured">"Already saved"</small>
+                    </Show>
+                </div>
+            </td>
+            <td class="result-address">
+                <ServiceAddress url protocol=result.protocol />
+                {result
+                    .certificate_unverified
+                    .then(|| {
+                        view! {
+                            <small class="discovery-certificate">"Unverified certificate"</small>
+                        }
+                    })}
+            </td>
+            <td class="result-http">
+                <span
+                    class="discovery-badge"
+                    class:warning=result.http_status.is_some_and(|status| status >= 400)
+                >
+                    {http_status(result.http_status)}
+                </span>
+            </td>
+            <td class="result-port">
+                <label class="visually-hidden" for=input_id.clone()>
+                    {local_label.clone()}
+                </label>
+                <input
+                    id=input_id
+                    aria-label=local_label
+                    type="number"
+                    min="1"
+                    max="65535"
+                    required
+                    disabled=move || {
+                        existing || busy.get() || !draft.with_value(|d| d.selected.get())
+                    }
+                    prop:value=move || draft.with_value(|d| d.local_port.get())
+                    on:input=move |event| {
+                        draft.with_value(|d| d.local_port.set(event_target_value(&event)))
+                    }
+                />
+            </td>
+            <td class="result-details">
+                <button
+                    type="button"
+                    class="icon-button"
+                    aria-label=format!("Details for port {}", result.target_port)
+                    disabled=move || busy.get()
+                    on:click=move |_| on_details.run(draft.get_value())
+                >
+                    <Icon name="chevron" />
+                </button>
+            </td>
+        </tr>
+    }
 }
 
 #[component]
@@ -632,7 +1217,10 @@ fn ServiceDetails(draft: SelectionDraft, ip: String, on_close: Callback<()>) -> 
         .into_iter()
         .map(|detail| {
             view! {
-                <div><dt>"Evidence"</dt><dd>{detail}</dd></div>
+                <div>
+                    <dt>"Evidence"</dt>
+                    <dd>{detail}</dd>
+                </div>
             }
         })
         .collect_view();
@@ -650,17 +1238,34 @@ fn ServiceDetails(draft: SelectionDraft, ip: String, on_close: Callback<()>) -> 
                     <span class="discovery-badge warning">
                         {if unknown { "UNIDENTIFIED" } else { "SERVICE DETAILS" }}
                     </span>
-                    <button type="button" class="icon-button" aria-label="Close details" on:click=close>
+                    <button
+                        type="button"
+                        class="icon-button"
+                        aria-label="Close details"
+                        on:click=close
+                    >
                         <Icon name="close" />
                     </button>
                 </div>
                 <h2 id="service-detail-title">
-                    {if unknown { "One response. One service." } else { "Review the service details." }}
+                    {if unknown {
+                        "One response. One service."
+                    } else {
+                        "Review the service details."
+                    }}
                 </h2>
                 <p>"Review the detected details before adding this service."</p>
                 <dl class="glass discovery-evidence">
-                    <div><dt>"Address"</dt><dd><ServiceAddress url protocol=result.protocol /></dd></div>
-                    <div><dt>"Response"</dt><dd>{http_status(result.http_status)}</dd></div>
+                    <div>
+                        <dt>"Address"</dt>
+                        <dd>
+                            <ServiceAddress url protocol=result.protocol />
+                        </dd>
+                    </div>
+                    <div>
+                        <dt>"Response"</dt>
+                        <dd>{http_status(result.http_status)}</dd>
+                    </div>
                     <div>
                         <dt>"Page title"</dt>
                         <dd>{result.page_title.unwrap_or_else(|| "Not provided".into())}</dd>
@@ -674,9 +1279,16 @@ fn ServiceDetails(draft: SelectionDraft, ip: String, on_close: Callback<()>) -> 
                         <dd>{result.server.unwrap_or_else(|| "Not provided".into())}</dd>
                     </div>
                     {evidence}
-                    {result.body_truncated.then(|| view! {
-                        <div><dt>"Response body"</dt><dd>"Response partially read."</dd></div>
-                    })}
+                    {result
+                        .body_truncated
+                        .then(|| {
+                            view! {
+                                <div>
+                                    <dt>"Response body"</dt>
+                                    <dd>"Response partially read."</dd>
+                                </div>
+                            }
+                        })}
                 </dl>
 
                 <div class="field">
@@ -705,7 +1317,11 @@ fn ServiceDetails(draft: SelectionDraft, ip: String, on_close: Callback<()>) -> 
                 <div class="field-grid">
                     <div class="field">
                         <label for="discovery-detail-target-port">"Target port"</label>
-                        <input id="discovery-detail-target-port" readonly prop:value=result.target_port.to_string() />
+                        <input
+                            id="discovery-detail-target-port"
+                            readonly
+                            prop:value=result.target_port.to_string()
+                        />
                     </div>
                     <div class="field">
                         <label for="discovery-detail-local-port">"Local port"</label>
@@ -726,7 +1342,9 @@ fn ServiceDetails(draft: SelectionDraft, ip: String, on_close: Callback<()>) -> 
                     "The local port opens the service through Wakezilla. You can change it."
                 </p>
                 <div class="discovery-actions">
-                    <button class="button" type="button" on:click=close>"Back"</button>
+                    <button class="button" type="button" on:click=close>
+                        "Back"
+                    </button>
                     <button class="button button-primary" type="submit" disabled=existing>
                         <Icon name="check" />
                         "Apply changes"

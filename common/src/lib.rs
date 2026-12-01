@@ -132,6 +132,9 @@ pub struct DiscoveredDevice {
     pub ip: String,
     pub mac: String,
     pub hostname: Option<String>,
+    /// Organization registered for the MAC prefix in the IEEE database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

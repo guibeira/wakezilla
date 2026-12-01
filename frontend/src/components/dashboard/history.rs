@@ -178,34 +178,115 @@ fn HistoryServiceFilter(
         })
     });
     view! {
-        <div class="activity-service-field"><span id="activity-service-label">"Services"</span>
-            <details class="activity-service-picker" node_ref=picker
+        <div class="activity-service-field">
+            <span id="activity-service-label">"Services"</span>
+            <details
+                class="activity-service-picker"
+                node_ref=picker
                 on:toggle=move |_| {
                     if picker.get_untracked().is_some_and(|e| e.has_attribute("open")) {
                         query.set(String::new());
-                        if let Some(element) = search.get_untracked() { let _ = element.focus(); }
+                        if let Some(element) = search.get_untracked() {
+                            let _ = element.focus();
+                        }
                     }
                 }
                 on:keydown=move |event: web_sys::KeyboardEvent| {
-                    if event.key() == "Escape" { event.prevent_default(); event.stop_propagation(); dismiss(); }
+                    if event.key() == "Escape"
+                        && picker.get_untracked().is_some_and(|e| e.has_attribute("open"))
+                    {
+                        event.prevent_default();
+                        event.stop_propagation();
+                        dismiss();
+                    }
                 }
                 on:focusout=move |event: web_sys::FocusEvent| {
                     if let Some(element) = picker.get_untracked()
-                        && let Some(target) = event.related_target().and_then(|target| target.dyn_into::<web_sys::Node>().ok())
-                        && !element.contains(Some(&target)) { close(); }
-                }>
-                <summary id="activity-service" node_ref=trigger aria-label=move || format!("Filter services: {}", label()) title=label><span>{label}</span><Icon name="chevron"/></summary>
-                <div class="activity-service-menu" role="group" aria-labelledby="activity-service-label">
-                    <label class="activity-service-search"><Icon name="search"/><input node_ref=search type="search" aria-label="Search services" placeholder="Search by name or port" prop:value=move || query.get() on:input=move |event| query.set(event_target_value(&event))/></label>
-                    <div class="activity-service-options"><For each=move || visible.get() key=|(port,_)| *port children=move |(port,name)| view! {
-                        <label class="activity-service-option"><input type="checkbox" aria-label=format!("{name} · {port}") prop:checked=move || selected.with(|ports| ports.contains(&port)) on:change=move |event| {
-                            let checked = event_target_checked(&event);
-                            selected.update(|ports| { if checked { ports.insert(port); } else { ports.remove(&port); } });
-                        }/><span>{name}<small>{format!("Port {port}")}</small></span></label>
-                    }/></div>
-                    <Show when=move || visible.with(Vec::is_empty)><p class="activity-service-empty" role="status">"No matching services."</p></Show>
+                        && let Some(target) = event
+                            .related_target()
+                            .and_then(|target| target.dyn_into::<web_sys::Node>().ok())
+                        && !element.contains(Some(&target))
+                    {
+                        close();
+                    }
+                }
+            >
+                <summary
+                    id="activity-service"
+                    node_ref=trigger
+                    aria-label=move || format!("Filter services: {}", label())
+                    title=label
+                >
+                    <span>{label}</span>
+                    <Icon name="chevron" />
+                </summary>
+                <div
+                    class="activity-service-menu"
+                    role="group"
+                    aria-labelledby="activity-service-label"
+                >
+                    <label class="activity-service-search">
+                        <Icon name="search" />
+                        <input
+                            node_ref=search
+                            type="search"
+                            aria-label="Search services"
+                            placeholder="Search by name or port"
+                            prop:value=move || query.get()
+                            on:input=move |event| query.set(event_target_value(&event))
+                        />
+                    </label>
+                    <div class="activity-service-options">
+                        <For
+                            each=move || visible.get()
+                            key=|(port, _)| *port
+                            children=move |(port, name)| {
+                                view! {
+                                    <label class="activity-service-option">
+                                        <input
+                                            type="checkbox"
+                                            aria-label=format!("{name} · {port}")
+                                            prop:checked=move || {
+                                                selected.with(|ports| ports.contains(&port))
+                                            }
+                                            on:change=move |event| {
+                                                let checked = event_target_checked(&event);
+                                                selected
+                                                    .update(|ports| {
+                                                        if checked {
+                                                            ports.insert(port);
+                                                        } else {
+                                                            ports.remove(&port);
+                                                        }
+                                                    });
+                                            }
+                                        />
+                                        <span>{name}<small>{format!("Port {port}")}</small></span>
+                                    </label>
+                                }
+                            }
+                        />
+                    </div>
+                    <Show when=move || visible.with(Vec::is_empty)>
+                        <p class="activity-service-empty" role="status">
+                            "No matching services."
+                        </p>
+                    </Show>
                     <p class="activity-service-hint">"No selection includes all services."</p>
-                    <div class="activity-service-actions"><button type="button" on:click=move |_| {selected.update(BTreeSet::clear); query.set(String::new());}>"All services"</button><button type="button" on:click=move |_| dismiss()>"Done"</button></div>
+                    <div class="activity-service-actions">
+                        <button
+                            type="button"
+                            on:click=move |_| {
+                                selected.update(BTreeSet::clear);
+                                query.set(String::new());
+                            }
+                        >
+                            "All services"
+                        </button>
+                        <button type="button" on:click=move |_| dismiss()>
+                            "Done"
+                        </button>
+                    </div>
                 </div>
             </details>
         </div>
@@ -363,33 +444,276 @@ pub fn HistoryPanel(
             .max(1)
     };
     view! {
-        <div class="detail-navigation"><Show when=move||show_back><button class="button" on:click=move |_| on_back.run(())>"Back to machine"</button></Show><button class="button" disabled=move || loading.get() on:click=move |_| load.run(())><Icon name="activity"/>"Refresh history"</button></div>
-        <ErrorMessage message=error.into()/>
-        <Show when=move || loading.get()><p class="loading-state" role="status">"Loading access history..."</p></Show>
-        <Show when=move || history.get().is_some()>
-            <div class="activity-summary glass"><div><p class="small-label">"SERVICE VISITS"</p><strong>{move||filtered.get().map(|h|h.services.iter().map(|s|s.timestamps.len()).sum::<usize>()).unwrap_or(0)}</strong></div>
-                <div class="activity-filters"><HistoryServiceFilter history selected=selected_services/>
-                    <label for="activity-period">"Date range"<select id="activity-period" aria-label="Activity period" prop:value=move||range.get() on:change=move|e|range.set(match event_target_value(&e).as_str(){"today"=>"today","30"=>"30","0"=>"0","custom"=>"custom",_=>"7"})><option value="today">"Today"</option><option value="7">"Last 7 days"</option><option value="30">"Last 30 days"</option><option value="0">"All time"</option><option value="custom">"Custom range"</option></select></label>
-                    <button type="button" class="button" on:click=move|_|{selected_services.update(BTreeSet::clear);range.set("7");}>"Reset filters"</button>
-                </div>
-                <Show when=move||range.get()=="custom"><div class="activity-custom-range"><label for="activity-from">"From"<input id="activity-from" type="datetime-local" step="60" prop:value=move||from.get() on:input=move|e|from.set(event_target_value(&e))/></label><label for="activity-to">"To"<input id="activity-to" type="datetime-local" step="60" prop:value=move||to.get() on:input=move|e|to.set(event_target_value(&e))/></label><p>"Dates and times use your browser's time zone."</p></div></Show>
-                <ErrorMessage message=Signal::derive(move||window.get().err())/>
-            </div>
-            <div class="history-controls"><div class="filters" role="group" aria-label="Group access records">{[("hour","Hour"),("day","Day"),("week","Week")].into_iter().map(|(value,label)| view! { <button class=move || if period.get() == value { "filter active" } else { "filter" } aria-pressed=move || (period.get() == value).to_string() on:click=move |_| period.set(value)>{label}</button> }).collect_view()}</div><label class="checkbox-field"><input type="checkbox" prop:checked=move || stacked.get() on:change=move |event| stacked.set(event_target_checked(&event))/>"Stack services"</label></div>
-            <Show when=move || !buckets.get().is_empty() fallback=|| view! { <p class="services-empty">"No access records yet."</p> }>
-                <div class="history-chart-scroll" tabindex="0" aria-label="Access chart; scroll to view all intervals"><div class="history-chart" role="img" aria-label="Access records per service, grouped by interval">{move || {
-                    let max = maximum() as f64;
-                    let services = service_info.get();
-                    buckets.get().into_iter().map(|(timestamp, values)| {
-                        let label = chrono::DateTime::from_timestamp_millis(timestamp).map(|time| time.format(if period.get() == "hour" { "%d/%m %Hh" } else { "%d/%m" }).to_string()).unwrap_or_default();
-                        let total: usize = values.iter().sum();
-                        let title = format!("{} UTC: {} access records", label, total);
-                        let services = services.clone();
-                        view! { <div class="history-column" title=title><div class=move || if stacked.get() { "history-bars stacked" } else { "history-bars" }>{values.into_iter().enumerate().map(|(index,count)| {let (name,color)=services.get(index).cloned().unwrap_or_else(||("Service".into(),index));view! { <span class="history-bar" style:height=format!("{}px", count as f64 / max * 140.0) style:background=format!("var(--history-series-{})", color % 6) tabindex={if count>0 {0}else{-1}} aria-label=format!("{name}: {count} accesses") title="" data-tooltip=format!("{name}: {count} accesses")></span> }}).collect_view()}</div><small>{label}</small></div> }
-                    }).collect_view()
-                }}</div></div><div class="history-service-legend" aria-label="Service colors">{move||service_info.get().into_iter().map(|(name,color)|view!{<span><i style:background=format!("var(--history-series-{})",color%6) aria-hidden="true"></i>{name}</span>}).collect_view()}</div><p class="history-caption">"Intervals use UTC. Hover over a bar to view its value."</p>
+        <div class="detail-navigation">
+            <Show when=move || show_back>
+                <button class="button" on:click=move |_| on_back.run(())>
+                    "Back to machine"
+                </button>
             </Show>
-            <section class="recent-visits glass"><h2>"Recent visits"</h2><div class="table-scroll"><table class="history-table"><thead><tr><th>"Service"</th><th>"Local port"</th><th>"Source IP"</th><th>"When"</th></tr></thead><tbody>{move||recent.get().into_iter().map(|(name,port,time,ip)|view!{<tr><td>{name}</td><td>{port}</td><td class="visit-source-ip">{ip.unwrap_or_else(||"Not recorded".into())}</td><td>{format_time(time)}</td></tr>}).collect_view()}</tbody></table></div><Show when=move||recent.get().is_empty()><p class="services-empty">"No access records in this period."</p></Show></section>
+            <button class="button" disabled=move || loading.get() on:click=move |_| load.run(())>
+                <Icon name="activity" />
+                "Refresh history"
+            </button>
+        </div>
+        <ErrorMessage message=error.into() />
+        <Show when=move || loading.get()>
+            <p class="loading-state" role="status">
+                "Loading access history..."
+            </p>
+        </Show>
+        <Show when=move || history.get().is_some()>
+            <div class="activity-summary glass">
+                <div>
+                    <p class="small-label">"SERVICE VISITS"</p>
+                    <strong>
+                        {move || {
+                            filtered
+                                .get()
+                                .map(|h| {
+                                    h.services.iter().map(|s| s.timestamps.len()).sum::<usize>()
+                                })
+                                .unwrap_or(0)
+                        }}
+                    </strong>
+                </div>
+                <div class="activity-filters">
+                    <HistoryServiceFilter history selected=selected_services />
+                    <label for="activity-period">
+                        "Date range"
+                        <select
+                            id="activity-period"
+                            aria-label="Activity period"
+                            prop:value=move || range.get()
+                            on:change=move |e| {
+                                range
+                                    .set(
+                                        match event_target_value(&e).as_str() {
+                                            "today" => "today",
+                                            "30" => "30",
+                                            "0" => "0",
+                                            "custom" => "custom",
+                                            _ => "7",
+                                        },
+                                    )
+                            }
+                        >
+                            <option value="today">"Today"</option>
+                            <option value="7">"Last 7 days"</option>
+                            <option value="30">"Last 30 days"</option>
+                            <option value="0">"All time"</option>
+                            <option value="custom">"Custom range"</option>
+                        </select>
+                    </label>
+                    <button
+                        type="button"
+                        class="button"
+                        on:click=move |_| {
+                            selected_services.update(BTreeSet::clear);
+                            range.set("7");
+                        }
+                    >
+                        "Reset filters"
+                    </button>
+                </div>
+                <Show when=move || range.get() == "custom">
+                    <div class="activity-custom-range">
+                        <label for="activity-from">
+                            "From"
+                            <input
+                                id="activity-from"
+                                type="datetime-local"
+                                step="60"
+                                prop:value=move || from.get()
+                                on:input=move |e| from.set(event_target_value(&e))
+                            />
+                        </label>
+                        <label for="activity-to">
+                            "To"
+                            <input
+                                id="activity-to"
+                                type="datetime-local"
+                                step="60"
+                                prop:value=move || to.get()
+                                on:input=move |e| to.set(event_target_value(&e))
+                            />
+                        </label>
+                        <p>"Dates and times use your browser's time zone."</p>
+                    </div>
+                </Show>
+                <ErrorMessage message=Signal::derive(move || window.get().err()) />
+            </div>
+            <div class="history-controls">
+                <div class="filters" role="group" aria-label="Group access records">
+                    {[("hour", "Hour"), ("day", "Day"), ("week", "Week")]
+                        .into_iter()
+                        .map(|(value, label)| {
+                            view! {
+                                <button
+                                    class=move || {
+                                        if period.get() == value {
+                                            "filter active"
+                                        } else {
+                                            "filter"
+                                        }
+                                    }
+                                    aria-pressed=move || (period.get() == value).to_string()
+                                    on:click=move |_| period.set(value)
+                                >
+                                    {label}
+                                </button>
+                            }
+                        })
+                        .collect_view()}
+                </div>
+                <label class="checkbox-field">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || stacked.get()
+                        on:change=move |event| stacked.set(event_target_checked(&event))
+                    />
+                    "Stack services"
+                </label>
+            </div>
+            <Show
+                when=move || !buckets.get().is_empty()
+                fallback=|| view! { <p class="services-empty">"No access records yet."</p> }
+            >
+                <div
+                    class="history-chart-scroll"
+                    tabindex="0"
+                    aria-label="Access chart; scroll to view all intervals"
+                >
+                    <div
+                        class="history-chart"
+                        role="img"
+                        aria-label="Access records per service, grouped by interval"
+                    >
+                        {move || {
+                            let max = maximum() as f64;
+                            let services = service_info.get();
+                            buckets
+                                .get()
+                                .into_iter()
+                                .map(|(timestamp, values)| {
+                                    let label = chrono::DateTime::from_timestamp_millis(timestamp)
+                                        .map(|time| {
+                                            time
+                                                .format(
+                                                    if period.get() == "hour" { "%d/%m %Hh" } else { "%d/%m" },
+                                                )
+                                                .to_string()
+                                        })
+                                        .unwrap_or_default();
+                                    let total: usize = values.iter().sum();
+                                    let title = format!("{} UTC: {} access records", label, total);
+                                    let services = services.clone();
+                                    view! {
+                                        <div class="history-column" title=title>
+                                            <div class=move || {
+                                                if stacked.get() {
+                                                    "history-bars stacked"
+                                                } else {
+                                                    "history-bars"
+                                                }
+                                            }>
+                                                {values
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(index, count)| {
+                                                        let (name, color) = services
+                                                            .get(index)
+                                                            .cloned()
+                                                            .unwrap_or_else(|| ("Service".into(), index));
+                                                        let tab_index = if count > 0 { 0 } else { -1 };
+                                                        view! {
+                                                            <span
+                                                                class="history-bar"
+                                                                style:height=format!("{}px", count as f64 / max * 140.0)
+                                                                style:background=format!(
+                                                                    "var(--history-series-{})",
+                                                                    color % 6,
+                                                                )
+                                                                tabindex=tab_index
+                                                                aria-label=format!("{name}: {count} accesses")
+                                                                title=""
+                                                                data-tooltip=format!("{name}: {count} accesses")
+                                                            ></span>
+                                                        }
+                                                    })
+                                                    .collect_view()}
+                                            </div>
+                                            <small>{label}</small>
+                                        </div>
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </div>
+                </div>
+                <div class="history-service-legend" aria-label="Service colors">
+                    {move || {
+                        service_info
+                            .get()
+                            .into_iter()
+                            .map(|(name, color)| {
+                                view! {
+                                    <span>
+                                        <i
+                                            style:background=format!(
+                                                "var(--history-series-{})",
+                                                color % 6,
+                                            )
+                                            aria-hidden="true"
+                                        ></i>
+                                        {name}
+                                    </span>
+                                }
+                            })
+                            .collect_view()
+                    }}
+                </div>
+                <p class="history-caption">
+                    "Intervals use UTC. Hover over a bar to view its value."
+                </p>
+            </Show>
+            <section class="recent-visits glass">
+                <h2>"Recent visits"</h2>
+                <div class="table-scroll">
+                    <table class="history-table">
+                        <thead>
+                            <tr>
+                                <th>"Service"</th>
+                                <th>"Local port"</th>
+                                <th>"Source IP"</th>
+                                <th>"When"</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {move || {
+                                recent
+                                    .get()
+                                    .into_iter()
+                                    .map(|(name, port, time, ip)| {
+                                        view! {
+                                            <tr>
+                                                <td>{name}</td>
+                                                <td>{port}</td>
+                                                <td class="visit-source-ip">
+                                                    {ip.unwrap_or_else(|| "Not recorded".into())}
+                                                </td>
+                                                <td>{format_time(time)}</td>
+                                            </tr>
+                                        }
+                                    })
+                                    .collect_view()
+                            }}
+                        </tbody>
+                    </table>
+                </div>
+                <Show when=move || recent.get().is_empty()>
+                    <p class="services-empty">"No access records in this period."</p>
+                </Show>
+            </section>
         </Show>
     }
 }
