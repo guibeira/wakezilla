@@ -19,9 +19,8 @@ use std::sync::{
 };
 use std::time::Duration;
 use wakezilla::{
-    config::ClientDetails,
     service::{self, Mode},
-    tray::{control_client, ServiceControl},
+    tray::{control_client, ClientSettings, ServiceControl},
 };
 
 const BG: u32 = 0x1c292b;
@@ -106,7 +105,7 @@ struct Snapshot {
     installed: bool,
     running: bool,
     ip: Option<String>,
-    settings: Option<ClientDetails>,
+    settings: Option<ClientSettings>,
     startup: Option<bool>,
 }
 
@@ -329,6 +328,7 @@ impl ClientWindow {
         let s = self.state.as_ref();
         let ip = s.and_then(|s| s.ip.as_deref());
         let settings = s.and_then(|s| s.settings.as_ref());
+        let details = settings.map(ClientSettings::details);
         let auto = s.and_then(|s| s.startup);
         let mut buttons = h_flex().gap_2();
         if s.is_some_and(|s| s.installed) {
@@ -456,14 +456,14 @@ impl ClientWindow {
                             .child(
                                 div().flex_1().child(field(
                                     "Configured port",
-                                    settings
+                                    details
                                         .map(|s| s.port.to_string())
                                         .unwrap_or_else(|| "Unavailable".into()),
                                 )),
                             )
                             .child(div().flex_1().child(field(
                                 "Authentication key",
-                                settings.map_or("Unavailable", |s| {
+                                details.map_or("Unavailable", |s| {
                                     if s.key_configured {
                                         "Configured"
                                     } else {
@@ -474,7 +474,16 @@ impl ClientWindow {
                     ),
             )
             .when(
-                settings.is_none() && s.is_some_and(|s| s.installed),
+                matches!(settings, Some(ClientSettings::LastKnown(_))),
+                |view| {
+                    view.child(muted(
+                        "Last known settings. The configured port and key status may have changed.",
+                    ))
+                },
+            )
+            .when(
+                !matches!(settings, Some(ClientSettings::Current(_)))
+                    && s.is_some_and(|s| s.installed),
                 |view| {
                     view.child(self.action(
                         "read-settings",

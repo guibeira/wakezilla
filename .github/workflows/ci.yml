@@ -169,7 +169,11 @@ jobs:
           printf '<!doctype html><html><head><title>wakezilla</title></head><body></body></html>\n' > target/frontend-dist/index.html
 
       - name: Run focused macOS desktop runtime tests
-        run: cargo test -p wakezilla --locked --features client-window --lib tray::desktop::tests::macos_
+        run: >-
+          cargo test -p wakezilla --locked --features client-window --lib --
+          tray::desktop::tests::macos_
+          service::tests::service_control_validation_rejects_legacy_user_writable_descriptor
+          tray::settings_tests
 
       - name: Test client window log filtering
         run: cargo test -p wakezilla --locked --features client-window --bin wakezilla-tray

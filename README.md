@@ -77,7 +77,7 @@ Trunk listens on `0.0.0.0:8080` and forwards `/api/` to the proxy on port `3000`
 The frontend uses the browser's origin, so it also works from another machine.
 
 Build both desktop executables with `cargo build --locked --features client-window --bins`.
-Run `wakezilla-tray --manage-client` to open the client window directly.
+Run `cargo run --locked --features client-window --bin wakezilla-tray -- --manage-client` to open the locally built client window.
 
 Run the Playwright E2E suite in its pinned browser container:
 

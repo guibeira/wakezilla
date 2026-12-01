@@ -895,14 +895,14 @@ fn write_unix_service_descriptor(path: &Path, contents: &str) -> Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn ensure_unix_descriptor_uses_protected_binary(mode: Mode) -> Result<()> {
-    let binary = protected_service_binary_path(mode)?;
-    let path = PathBuf::from(descriptor_path(mode));
-    #[cfg(target_os = "linux")]
-    let canonical = generate_systemd_unit(mode);
-    #[cfg(target_os = "macos")]
-    let canonical = launchd_plist_with_startup(mode, automatic_startup(mode)?);
-    validate_unix_service_files_at(&binary, &path, &canonical, 0, 0).with_context(|| {
+fn ensure_unix_descriptor_uses_protected_binary(
+    mode: Mode,
+    binary: &Path,
+    descriptor: &Path,
+    owner_uid: u32,
+    owner_gid: u32,
+) -> Result<()> {
+    validate_unix_service_files_at(mode, binary, descriptor, owner_uid, owner_gid).with_context(|| {
         format!(
             "run `wakezilla setup --mode {} --port <port> --yes` to migrate {} to the protected binary",
             mode.service_arg(),
@@ -911,11 +911,11 @@ fn ensure_unix_descriptor_uses_protected_binary(mode: Mode) -> Result<()> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn validate_unix_service_files_at(
+    mode: Mode,
     binary: &Path,
     descriptor: &Path,
-    canonical_descriptor: &str,
     owner_uid: u32,
     owner_gid: u32,
 ) -> Result<()> {
@@ -946,7 +946,11 @@ fn validate_unix_service_files_at(
     }
     let contents = std::fs::read_to_string(descriptor)
         .with_context(|| format!("reading service descriptor {}", descriptor.display()))?;
-    if contents != canonical_descriptor {
+    #[cfg(target_os = "linux")]
+    let canonical = systemd_unit_uses_protected_binary(mode, &contents);
+    #[cfg(target_os = "macos")]
+    let canonical = launchd_plist_uses_protected_binary(mode, &contents);
+    if !canonical {
         anyhow::bail!(
             "unsafe legacy service descriptor {} references a non-protected executable",
             descriptor.display()
@@ -2200,7 +2204,13 @@ pub fn set_automatic_startup(mode: Mode, enabled: bool) -> Result<()> {
 fn ensure_service_uses_protected_binary(mode: Mode) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        ensure_unix_descriptor_uses_protected_binary(mode)
+        ensure_unix_descriptor_uses_protected_binary(
+            mode,
+            &protected_service_binary_path(mode)?,
+            Path::new(&descriptor_path(mode)),
+            0,
+            0,
+        )
     }
     #[cfg(target_os = "windows")]
     {
@@ -2822,7 +2832,7 @@ mod tests {
         assert_eq!(std::fs::read(&preserved_data).unwrap(), b"do not delete");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn service_control_validation_rejects_legacy_user_writable_descriptor() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -2831,34 +2841,44 @@ mod tests {
         std::fs::write(&binary, b"protected executable").expect("binary");
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
             .expect("binary mode");
-        let canonical = generate_systemd_unit(Mode::Proxy);
+        let mode = Mode::Proxy;
+        #[cfg(target_os = "linux")]
+        let canonical = generate_systemd_unit(mode);
+        #[cfg(target_os = "macos")]
+        let canonical = generate_launchd_plist(mode);
         std::fs::write(&descriptor, &canonical).expect("descriptor");
         std::fs::set_permissions(&descriptor, std::fs::Permissions::from_mode(0o644))
             .expect("descriptor mode");
 
-        validate_unix_service_files_at(
-            &binary,
-            &descriptor,
-            &canonical,
-            unsafe { libc::geteuid() },
-            unsafe { libc::getegid() },
-        )
-        .expect("canonical protected service files");
+        let validate = || {
+            ensure_unix_descriptor_uses_protected_binary(
+                mode,
+                &binary,
+                &descriptor,
+                unsafe { libc::geteuid() },
+                unsafe { libc::getegid() },
+            )
+        };
+        validate().expect("canonical protected service files");
+        #[cfg(target_os = "macos")]
+        {
+            std::fs::write(&descriptor, launchd_plist_with_startup(mode, false)).unwrap();
+            validate().expect("canonical manual startup descriptor");
+        }
 
         let legacy = canonical.replace(
-            "/usr/local/libexec/wakezilla/wakezilla-proxy",
+            protected_service_binary_path(mode)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "/home/alice/.local/bin/wakezilla",
         );
         std::fs::write(&descriptor, legacy).expect("legacy descriptor");
-        let error = validate_unix_service_files_at(
-            &binary,
-            &descriptor,
-            &canonical,
-            unsafe { libc::geteuid() },
-            unsafe { libc::getegid() },
-        )
-        .expect_err("legacy descriptor must fail closed");
-        assert!(error.to_string().contains("unsafe legacy"));
+        let error = validate().expect_err("legacy descriptor must fail closed");
+        assert!(error
+            .to_string()
+            .contains("wakezilla setup --mode proxy --port <port> --yes"));
+        assert!(format!("{error:#}").contains("unsafe legacy"));
     }
 
     #[cfg(target_os = "windows")]
