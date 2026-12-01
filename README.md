@@ -15,7 +15,8 @@ terminal UI, or desktop tray.
 [Documentation](https://wakezilla.dev/docs/) ·
 [Installation](https://wakezilla.dev/docs/getting-started/installation/) ·
 [Quick start](https://wakezilla.dev/docs/getting-started/quick-start/) ·
-[Releases](https://github.com/guibeira/wakezilla/releases)
+[Releases](https://github.com/guibeira/wakezilla/releases) ·
+[Privacy policy](PRIVACY.md)
 
 ## Features
 
