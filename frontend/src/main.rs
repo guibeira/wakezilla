@@ -19,9 +19,11 @@ fn App() -> impl IntoView {
         <Html attr:lang="en" />
         <Title text="Wakezilla" />
         <Router>
-                <Routes fallback=|| view! { <p>"Page not found. "<a href="/">"Return to dashboard"</a></p> }>
-                    <Route path=path!("/*any") view=HomePage />
-                </Routes>
+            <Routes fallback=|| {
+                view! { <p>"Page not found. "<a href="/">"Return to dashboard"</a></p> }
+            }>
+                <Route path=path!("/*any") view=HomePage />
+            </Routes>
         </Router>
     }
 }
