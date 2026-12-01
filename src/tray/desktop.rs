@@ -43,6 +43,8 @@ const CLIENT_START_ID: &str = "client_start";
 const CLIENT_STOP_ID: &str = "client_stop";
 const CLIENT_RESTART_ID: &str = "client_restart";
 const CLIENT_LOGS_ID: &str = "client_logs";
+#[cfg(feature = "client-window")]
+const VIEW_CLIENT_ID: &str = "view_client";
 
 #[derive(Debug)]
 enum UserEvent {
@@ -53,10 +55,16 @@ enum UserEvent {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ServiceControl {
+pub enum ServiceControl {
     Start,
     Stop,
     Restart,
+    #[cfg(feature = "client-window")]
+    EnableStartup,
+    #[cfg(feature = "client-window")]
+    DisableStartup,
+    #[cfg(feature = "client-window")]
+    RefreshDetails,
 }
 
 struct ModeMenu {
@@ -74,6 +82,10 @@ struct TrayMenu {
 }
 
 struct TrayApp {
+    #[cfg(feature = "client-window")]
+    client_window: Option<std::process::Child>,
+    #[cfg(feature = "client-window")]
+    roles: Option<(bool, bool)>,
     dashboard_url: String,
     proxy: EventLoopProxy<UserEvent>,
     menu: Option<TrayMenu>,
@@ -337,6 +349,10 @@ pub fn run() -> Result<()> {
     start_refresh_timer(proxy.clone());
 
     let mut app = TrayApp {
+        #[cfg(feature = "client-window")]
+        client_window: None,
+        #[cfg(feature = "client-window")]
+        roles: None,
         dashboard_url,
         proxy,
         menu: None,
@@ -419,7 +435,7 @@ impl ApplicationHandler<UserEvent> for TrayApp {
 
 impl TrayApp {
     fn create_tray_icon(&mut self) -> Result<()> {
-        let (root_menu, tray_menu) = build_menu()?;
+        let (root_menu, tray_menu) = build_menu(false, !cfg!(feature = "client-window"))?;
         let icon = load_tray_icon()?;
 
         let tray_icon_builder = TrayIconBuilder::new()
@@ -443,6 +459,8 @@ impl TrayApp {
 
     fn handle_menu_event(&mut self, event_loop: &ActiveEventLoop, id: &str) {
         match id {
+            #[cfg(feature = "client-window")]
+            VIEW_CLIENT_ID => self.open_client_window(false),
             OPEN_DASHBOARD_ID => self.open_dashboard(),
             COPY_DASHBOARD_URL_ID => self.copy_dashboard_url(),
             SETUP_ID => self.configure_startup(),
@@ -461,6 +479,9 @@ impl TrayApp {
             CLIENT_RESTART_ID => {
                 self.run_service_control(service::Mode::Client, ServiceControl::Restart)
             }
+            #[cfg(feature = "client-window")]
+            CLIENT_LOGS_ID => self.open_client_window(true),
+            #[cfg(not(feature = "client-window"))]
             CLIENT_LOGS_ID => self.open_logs(service::Mode::Client),
             _ => {}
         }
@@ -470,6 +491,52 @@ impl TrayApp {
         match open::that(&self.dashboard_url) {
             Ok(()) => self.set_message(format!("Opened {}", self.dashboard_url)),
             Err(error) => self.set_message(format!("Failed to open dashboard: {error}")),
+        }
+    }
+
+    #[cfg(feature = "client-window")]
+    fn open_client_window(&mut self, logs: bool) {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let result = (|| -> Result<()> {
+            if let Some(child) = &mut self.client_window {
+                if child.try_wait()?.is_none() {
+                    if let Some(pipe) = &mut child.stdin {
+                        match writeln!(pipe, "{}", if logs { "logs" } else { "overview" }) {
+                            Ok(()) => return Ok(()),
+                            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                                if let Some(mut closing) = self.client_window.take() {
+                                    std::thread::spawn(move || closing.wait());
+                                }
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+            }
+            let current = std::env::current_exe()?;
+            let helper = if is_wakezilla_tray_exe(&current) {
+                current
+            } else {
+                sibling_exe(&current, "wakezilla-tray").context("Could not find wakezilla-tray")?
+            };
+            let mut command = Command::new(helper);
+            command
+                .args(["--manage-client", "--from-tray"])
+                .stdin(Stdio::piped());
+            if logs {
+                command.arg("--logs");
+            }
+            self.client_window = Some(
+                command
+                    .spawn()
+                    .context("Could not open the client window")?,
+            );
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.set_message(format!("Could not show this PC: {error}"));
         }
     }
 
@@ -560,6 +627,20 @@ impl TrayApp {
     }
 
     fn refresh_status(&mut self) {
+        #[cfg(feature = "client-window")]
+        if let Some(status) = self
+            .client_window
+            .as_mut()
+            .and_then(|child| child.try_wait().ok())
+            .flatten()
+        {
+            self.client_window = None;
+            if !status.success() {
+                self.set_message(format!(
+                    "The client window exited ({status}). Select View this PC to reopen it."
+                ));
+            }
+        }
         if self.menu.is_none() || self.status_refresh_in_flight {
             return;
         }
@@ -577,6 +658,27 @@ impl TrayApp {
 
     fn apply_status(&mut self, statuses: ServiceStatuses) {
         self.status_refresh_in_flight = false;
+        #[cfg(feature = "client-window")]
+        {
+            let roles = (
+                statuses.client.installed,
+                statuses.proxy.installed || !statuses.client.installed,
+            );
+            if self.roles != Some(roles) {
+                match build_menu(roles.0, roles.1) {
+                    Ok((root, menu)) => {
+                        if let Some(tray) = &self.tray_icon {
+                            tray.set_menu(Some(Box::new(root)));
+                        }
+                        self.menu = Some(menu);
+                        self.roles = Some(roles);
+                    }
+                    Err(error) => {
+                        self.set_message(format!("Could not update the tray menu: {error}"))
+                    }
+                }
+            }
+        }
         if let Some(menu) = &self.menu {
             update_mode_menu(service::Mode::Proxy, &menu.proxy, statuses.proxy);
             update_mode_menu(service::Mode::Client, &menu.client, statuses.client);
@@ -596,11 +698,17 @@ impl ServiceControl {
             ServiceControl::Start => "start",
             ServiceControl::Stop => "stop",
             ServiceControl::Restart => "restart",
+            #[cfg(feature = "client-window")]
+            ServiceControl::EnableStartup => "enable-startup",
+            #[cfg(feature = "client-window")]
+            ServiceControl::DisableStartup => "disable-startup",
+            #[cfg(feature = "client-window")]
+            ServiceControl::RefreshDetails => "refresh-details",
         }
     }
 }
 
-fn build_menu() -> Result<(Menu, TrayMenu)> {
+fn build_menu(show_client: bool, show_dashboard: bool) -> Result<(Menu, TrayMenu)> {
     let open_dashboard = MenuItem::with_id(OPEN_DASHBOARD_ID, "Open dashboard", true, None);
     let copy_dashboard_url =
         MenuItem::with_id(COPY_DASHBOARD_URL_ID, "Copy dashboard URL", true, None);
@@ -618,13 +726,26 @@ fn build_menu() -> Result<(Menu, TrayMenu)> {
     let separator4 = PredefinedMenuItem::separator();
 
     let root = Menu::new();
+    root.append_items(&[&message, &separator1])?;
+    #[cfg(feature = "client-window")]
+    if show_client {
+        root.append(&MenuItem::with_id(
+            VIEW_CLIENT_ID,
+            "View this PC",
+            true,
+            None,
+        ))?;
+    }
+    #[cfg(not(feature = "client-window"))]
+    let _ = show_client;
+    if show_dashboard {
+        root.append_items(&[&open_dashboard, &copy_dashboard_url])?;
+    }
+    root.append(&separator2)?;
+    if show_dashboard {
+        root.append(&proxy_submenu)?;
+    }
     root.append_items(&[
-        &message,
-        &separator1,
-        &open_dashboard,
-        &copy_dashboard_url,
-        &separator2,
-        &proxy_submenu,
         &client_submenu,
         &separator3,
         &setup,
@@ -736,6 +857,12 @@ fn run_service_control(mode: service::Mode, control: ServiceControl) -> Result<S
             ServiceControl::Start => service::start(mode),
             ServiceControl::Stop => service::stop(mode),
             ServiceControl::Restart => service::restart(mode),
+            #[cfg(feature = "client-window")]
+            ServiceControl::EnableStartup => service::set_automatic_startup(mode, true),
+            #[cfg(feature = "client-window")]
+            ServiceControl::DisableStartup => service::set_automatic_startup(mode, false),
+            #[cfg(feature = "client-window")]
+            ServiceControl::RefreshDetails => config::ClientDetails::refresh(),
         }
         .with_context(|| format!("failed to {} {} service", control.verb(), mode_label(mode)))?;
 
@@ -762,6 +889,76 @@ fn run_service_control(mode: service::Mode, control: ServiceControl) -> Result<S
         mode_label(mode),
         control.verb()
     ))
+}
+
+#[cfg(feature = "client-window")]
+pub fn control_client(action: ServiceControl) -> Result<String> {
+    if service::is_elevated() {
+        return run_service_control(service::Mode::Client, action);
+    }
+    let exe = wakezilla_cli_exe()?;
+    let args = [
+        "--no-update-check",
+        "service",
+        action.verb(),
+        "--mode",
+        "client",
+    ];
+    #[cfg(target_os = "linux")]
+    let output = Command::new("pkexec").arg(exe).args(args).output()?;
+    #[cfg(target_os = "macos")]
+    let output = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "set cmd to \"\"",
+            "-e",
+            "repeat with arg in argv",
+            "-e",
+            "set cmd to cmd & space & quoted form of (arg as text)",
+            "-e",
+            "end repeat",
+            "-e",
+            "do shell script cmd with administrator privileges",
+            "-e",
+            "end run",
+            "--",
+        ])
+        .arg(exe)
+        .args(args)
+        .output()?;
+    #[cfg(target_os = "windows")]
+    let output = {
+        use std::os::windows::process::CommandExt;
+        // The arguments are fixed service verbs. PowerShell quotes the executable path.
+        let script = format!(
+            "$ErrorActionPreference='Stop'; $p=Start-Process -Verb RunAs -Wait -PassThru -WindowStyle Hidden -FilePath {} -ArgumentList {}; exit $p.ExitCode",
+            powershell_quote(&exe.to_string_lossy()), powershell_quote(&args.join(" "))
+        );
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x08000000)
+            .output()?
+    };
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "The {} request was cancelled or failed ({}). {}",
+            action.verb(),
+            output.status,
+            message.trim()
+        );
+    }
+    Ok(match action {
+        ServiceControl::Start => "Client start requested.",
+        ServiceControl::Stop => "Client stop requested.",
+        ServiceControl::Restart => "Client restart requested.",
+        ServiceControl::EnableStartup => "Automatic startup enabled.",
+        ServiceControl::DisableStartup => "Manual startup enabled.",
+        ServiceControl::RefreshDetails => "Client settings updated.",
+    }
+    .into())
 }
 
 fn check_latest_version() -> Result<String> {

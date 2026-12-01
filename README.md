@@ -28,6 +28,7 @@ terminal UI, or desktop tray.
 - Configure the client from generated commands, verify the connection, or resume setup later.
 - Shut down idle machines through authenticated proxy-to-client requests.
 - Run the proxy and client as native system services.
+- Select **View this PC** in the Windows or macOS tray to manage the client, copy its local IP, and search its local logs by text or date.
 - Operate Wakezilla through the web, terminal UI, or desktop tray.
 
 ## How it works
@@ -74,6 +75,9 @@ For local development, start the frontend from `frontend/` with `trunk serve`
 and run the proxy from the repository root with `cargo run --bin wakezilla -- proxy-server`.
 Trunk listens on `0.0.0.0:8080` and forwards `/api/` to the proxy on port `3000`.
 The frontend uses the browser's origin, so it also works from another machine.
+
+Build both desktop executables with `cargo build --locked --features client-window --bins`.
+Run `cargo run --locked --features client-window --bin wakezilla-tray -- --manage-client` to open the locally built client window.
 
 Run the Playwright E2E suite in its pinned browser container:
 

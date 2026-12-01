@@ -10,6 +10,87 @@ mod desktop;
 ))]
 pub use desktop::run;
 
+#[cfg(feature = "client-window")]
+pub use desktop::{control_client, ServiceControl};
+
+#[cfg(feature = "client-window")]
+pub enum ClientSettings {
+    Current(crate::config::ClientDetails),
+    LastKnown(crate::config::ClientDetails),
+}
+
+#[cfg(feature = "client-window")]
+impl ClientSettings {
+    pub fn details(&self) -> &crate::config::ClientDetails {
+        match self {
+            Self::Current(details) | Self::LastKnown(details) => details,
+        }
+    }
+}
+
+#[cfg(feature = "client-window")]
+fn read_published_settings(
+    file: std::fs::File,
+    config_modified: std::io::Result<std::time::SystemTime>,
+) -> Option<ClientSettings> {
+    match config_modified {
+        Ok(time) if file.metadata().ok()?.modified().ok()? >= time => serde_json::from_reader(file)
+            .ok()
+            .map(ClientSettings::Current),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => serde_json::from_reader(file)
+            .ok()
+            .map(ClientSettings::LastKnown),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "client-window")]
+pub fn client_settings() -> Option<ClientSettings> {
+    use crate::config::{self, ClientDetails, Config};
+    let path = config::config_path();
+    if let Ok(file) = std::fs::File::open(config::data_path(config::CLIENT_DETAILS_FILE)) {
+        let config_modified = std::fs::metadata(&path).and_then(|m| m.modified());
+        if let Some(settings) = read_published_settings(file, config_modified) {
+            return Some(settings);
+        }
+    }
+    // For older installs use a readable config, or let the user request elevation.
+    // The optional config loader alone would return defaults for a missing file.
+    std::fs::File::open(&path).ok()?;
+    Config::load_from(&path)
+        .ok()
+        .map(|cfg| ClientDetails::from_config(&cfg))
+        .map(ClientSettings::Current)
+}
+
+#[cfg(all(test, feature = "client-window"))]
+mod settings_tests {
+    use super::{read_published_settings, ClientSettings};
+    use std::{fs::File, io::ErrorKind, time::Duration};
+
+    #[test]
+    fn published_settings_distinguish_unverified_from_current_and_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client-details.json");
+        std::fs::write(&path, r#"{"port":3001,"key_configured":true}"#).unwrap();
+        let read = |mtime| read_published_settings(File::open(&path).unwrap(), mtime);
+        let published = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let Some(ClientSettings::LastKnown(details)) =
+            read(Err(ErrorKind::PermissionDenied.into()))
+        else {
+            panic!("protected metadata should leave published settings available as last known");
+        };
+        assert_eq!(details.port, 3001);
+        assert!(matches!(
+            read(Ok(published)),
+            Some(ClientSettings::Current(_))
+        ));
+        assert!(read(Ok(published + Duration::from_secs(1))).is_none());
+        assert!(read(Err(ErrorKind::NotFound.into())).is_none());
+    }
+}
+
 #[cfg(not(all(
     feature = "desktop-tray",
     any(target_os = "macos", target_os = "windows", target_os = "linux")

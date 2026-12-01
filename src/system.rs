@@ -2,6 +2,15 @@
 use pnet::datalink;
 use std::process::Command;
 
+/// Ask the local IPv4 routing table for the preferred source without sending traffic.
+#[cfg(any(not(windows), feature = "client-window"))]
+pub fn route_ip() -> Option<std::net::IpAddr> {
+    use std::net::{Ipv4Addr, UdpSocket};
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
 #[allow(dead_code)]
 pub fn get_local_mac_addresses() -> Vec<String> {
     #[cfg(windows)]

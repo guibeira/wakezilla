@@ -142,6 +142,15 @@ fn launchd_plist_uses_only_the_fixed_protected_binary() {
         Mode::Client,
         &plist
     ));
+    let manual = plist.replace("<true/>", "<false/>");
+    assert!(service::launchd_plist_uses_protected_binary(
+        Mode::Client,
+        &manual
+    ));
+    assert!(!service::launchd_plist_uses_protected_binary(
+        Mode::Client,
+        &manual.replace("client-server", "proxy-server")
+    ));
 
     let legacy = plist.replace(
         "/Library/PrivilegedHelperTools/dev.wakezilla.client",
