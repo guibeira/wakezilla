@@ -192,7 +192,9 @@ fn HistoryServiceFilter(
                     }
                 }
                 on:keydown=move |event: web_sys::KeyboardEvent| {
-                    if event.key() == "Escape" {
+                    if event.key() == "Escape"
+                        && picker.get_untracked().is_some_and(|e| e.has_attribute("open"))
+                    {
                         event.prevent_default();
                         event.stop_propagation();
                         dismiss();
