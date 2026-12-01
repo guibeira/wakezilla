@@ -43,8 +43,10 @@ test('handles navigation, errors, settings and confirmed actions', async ({ page
       const iface = url.searchParams.get('interface');
       scanInterfaces.push(iface);
       return send([
-        { ip: '192.168.1.90', mac: '48:51:CF:00:00:90', hostname: iface ? 'Test discovery' : null, vendor: 'Intelbras' },
-        { ip: '192.168.1.91', mac: '02:00:00:00:00:91', hostname: null },
+        { ip: '192.168.1.90', mac: '48:51:CF:00:00:90', hostname: null, vendor: 'Intelbras' },
+        { ip: '192.168.1.200', mac: '48:51:cf:00:00:90', hostname: iface ? 'Test discovery' : null },
+        { ip: '192.168.1.200', mac: '48:51:CF:00:00:90', hostname: null },
+        { ip: '192.168.1.200', mac: '02:00:00:00:00:91', hostname: null },
       ]);
     }
     const match=path.match(/^\/api\/machines\/([^/]+)(.*)$/);
@@ -130,15 +132,22 @@ test('handles navigation, errors, settings and confirmed actions', async ({ page
     const search = page.getByRole('button', { name: 'Find machines', exact: true });
     await search.click();
     const identified = page.locator('.discover-card').filter({hasText:'192.168.1.90'});
+    await expect(page.locator('.discover-card')).toHaveCount(2);
+    await expect(identified.locator('code')).toHaveText(['192.168.1.90', '192.168.1.200']);
     await expect(identified.locator('strong')).toHaveText('Intelbras');
     await expect(identified).toContainText('MAC vendor');
-    await expect(page.locator('.discover-card').filter({hasText:'192.168.1.91'})).toContainText('Name unavailable');
+    const other = page.locator('.discover-card').filter({hasText:'02:00:00:00:00:91'});
+    await expect(other.locator('code')).toHaveText('192.168.1.200');
+    await expect(other).toContainText('Name unavailable');
     await page.locator('#register-interface').selectOption('eth-test');
     await search.click();
     await expect(identified.locator('strong')).toHaveText('Test discovery');
     await expect(identified).toContainText('MAC vendor · Intelbras');
     expect(scanInterfaces).toEqual([null, 'eth-test']);
+    await expect(identified.getByRole('radio', {name: /IP 1.*192\.168\.1\.90/})).toBeChecked();
+    await identified.getByRole('radio', {name: /IP 2.*192\.168\.1\.200/}).check();
     await identified.getByRole('button',{name:'Choose machine',exact:true}).click();
+    await expect(page.locator('#register-ip')).toHaveValue('192.168.1.200');
     await expect(page.locator('#register-mac')).toHaveValue('48:51:CF:00:00:90');
     await expect(page.locator('#register-name')).toHaveValue('Test discovery');
     await page.getByRole('button',{name:'Back',exact:true}).click();

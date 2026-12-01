@@ -7,7 +7,8 @@ use super::{
 use crate::{
     api,
     models::{
-        DiscoveredDevice, Machine, NetworkInterface, UpdateMachinePayload, validate_machine_form,
+        DiscoveredMachine, Machine, NetworkInterface, UpdateMachinePayload,
+        group_discovered_machines, validate_machine_form,
     },
 };
 use leptos::prelude::*;
@@ -111,13 +112,14 @@ pub fn Registration(state: DashboardState) -> impl IntoView {
     </main>}
 }
 
-fn device_label(device: &DiscoveredDevice, machines: &[Machine]) -> (String, Option<String>, bool) {
+fn device_label(group: &DiscoveredMachine, machines: &[Machine]) -> (String, Option<String>, bool) {
+    let device = &group.primary;
     let saved = machines
         .iter()
         .find(|machine| machine.mac.eq_ignore_ascii_case(&device.mac));
     let name = device.hostname.as_deref().or_else(|| {
         saved
-            .filter(|machine| machine.ip == device.ip)
+            .filter(|machine| group.ips().any(|ip| ip == &machine.ip))
             .map(|machine| machine.name.as_str())
     });
     let vendor = device.vendor.as_deref();
@@ -137,7 +139,7 @@ fn ChooseMachine(
 ) -> impl IntoView {
     let interfaces = RwSignal::new(Vec::<NetworkInterface>::new());
     let interface = RwSignal::new(String::new());
-    let devices = RwSignal::new(Vec::<DiscoveredDevice>::new());
+    let devices = RwSignal::new(Vec::<DiscoveredMachine>::new());
     let scanning = RwSignal::new(false);
     let searched = RwSignal::new(false);
     let error = RwSignal::new(None);
@@ -147,26 +149,59 @@ fn ChooseMachine(
             Err(message) => error.set(Some(message)),
         }
     });
-    view! {<section class="onboarding-content choose-machine"><p class="eyebrow">"YOUR MACHINE"</p><h1>"Choose a machine to connect."</h1><p class="section-intro">"Find it on your local network or enter its details manually."</p><div class="glass registration-search"><div class="field"><label for="register-interface">"Network interface"</label><select id="register-interface" disabled=move||scanning.get()||busy.get() prop:value=move||interface.get() on:change=move|e|interface.set(event_target_value(&e))><option value="">"Automatic selection"</option>{move||interfaces.get().into_iter().map(|i|view!{<option value=i.name.clone()>{format!("{} · {}",i.name,i.ip)}</option>}).collect_view()}</select></div><button class="button button-primary" disabled=move||scanning.get()||busy.get() on:click=move|_|{scanning.set(true);error.set(None);devices.set(vec![]);leptos::task::spawn_local_scoped_with_cancellation(async move{match api::fetch_scan_network(interface.get_untracked()).await{Ok(values)=>devices.set(values),Err(message)=>error.set(Some(message))};scanning.set(false);searched.set(true);});}><Icon name="scan"/>{move||if scanning.get(){"Searching..."}else{"Find machines"}}</button></div>
+    view! {<section class="onboarding-content choose-machine"><p class="eyebrow">"YOUR MACHINE"</p><h1>"Choose a machine to connect."</h1><p class="section-intro">"Find it on your local network or enter its details manually."</p><div class="glass registration-search"><div class="field"><label for="register-interface">"Network interface"</label><select id="register-interface" disabled=move||scanning.get()||busy.get() prop:value=move||interface.get() on:change=move|e|interface.set(event_target_value(&e))><option value="">"Automatic selection"</option>{move||interfaces.get().into_iter().map(|i|view!{<option value=i.name.clone()>{format!("{} · {}",i.name,i.ip)}</option>}).collect_view()}</select></div><button class="button button-primary" disabled=move||scanning.get()||busy.get() on:click=move|_|{scanning.set(true);error.set(None);devices.set(vec![]);leptos::task::spawn_local_scoped_with_cancellation(async move{match api::fetch_scan_network(interface.get_untracked()).await{Ok(values)=>devices.set(group_discovered_machines(values)),Err(message)=>error.set(Some(message))};scanning.set(false);searched.set(true);});}><Icon name="scan"/>{move||if scanning.get(){"Searching..."}else{"Find machines"}}</button></div>
     <ErrorMessage message=error.into()/><Show when=move||scanning.get()><p role="status">"Searching your local network..."</p></Show>
     <Show when=move||searched.get()&&!scanning.get()&&devices.get().is_empty()&&error.get().is_none()><div class="glass registration-empty"><h2>"No machines found"</h2><p>"Try another interface or add the machine manually."</p></div></Show>
-    <div class="registration-devices">{move||devices.get().into_iter().map(|d| {
-        let (name, vendor, added) = state.machines.with(|machines| device_label(&d, machines));
-        view! {
-            <div class="glass discover-card"><Icon name="server"/>
-                <div><strong>{name}</strong>{vendor.map(|text| view!{<small>{text}</small>})}<code>{d.ip.clone()}</code><small>{d.mac.clone()}</small></div>
-                <button class="button" disabled=move || added || busy.get() on:click=move |_| {
-                    let mut m = new_machine();
-                    m.name = d.hostname.clone().unwrap_or_default();
-                    m.ip = d.ip.clone();
-                    m.mac = d.mac.clone();
-                    state.draft_machine.set(m);
-                    state.registration.set(Some(RegistrationStage::Identity));
-                }>{if added { "Already added" } else { "Choose machine" }}</button>
-            </div>
-        }
+    <div class="registration-devices">{move || devices.get().into_iter().map(|group| {
+        let (name, vendor, added) = state.machines.with(|machines| device_label(&group, machines));
+        view! { <DiscoveredMachineCard group name vendor added state busy/> }
     }).collect_view()}</div>
     <div class="modal-actions"><button class="button" disabled=move||busy.get() on:click=move|_|on_cancel.run(())>"Continue later"</button><button class="button" disabled=move||busy.get() on:click=move|_|{state.draft_machine.set(new_machine());state.registration.set(Some(RegistrationStage::Identity));}><Icon name="plus"/>"Add manually"</button></div></section>}
+}
+
+#[component]
+fn DiscoveredMachineCard(
+    group: DiscoveredMachine,
+    name: String,
+    vendor: Option<String>,
+    added: bool,
+    state: DashboardState,
+    busy: Signal<bool>,
+) -> impl IntoView {
+    let selected_ip = RwSignal::new(group.primary.ip.clone());
+    let addresses = if group.other_ips.is_empty() {
+        view! { <code>{group.primary.ip.clone()}</code> }.into_any()
+    } else {
+        let radio_group = format!("scan-ip-{}", group.primary.mac);
+        view! {
+            <fieldset class="scan-addresses" disabled=added>
+                <legend class="sr-only">"IP address for registration"</legend>
+                {group.ips().enumerate().map(|(index, ip)| {
+                    let first = index == 0;
+                    view! {
+                        <label>
+                            <input type="radio" name=radio_group.clone() value=ip.clone() checked=first
+                                on:change=move |event| selected_ip.set(event_target_value(&event))/>
+                            <span>{format!("IP {}", index + 1)}</span><code>{ip.clone()}</code>
+                        </label>
+                    }
+                }).collect_view()}
+            </fieldset>
+        }.into_any()
+    };
+    view! {
+        <div class="glass discover-card"><Icon name="server"/>
+            <div><strong>{name}</strong>{vendor.map(|text| view!{<small>{text}</small>})}{addresses}<small>{group.primary.mac.clone()}</small></div>
+            <button class="button" disabled=move || added || busy.get() on:click=move |_| {
+                let mut machine = new_machine();
+                machine.name = group.primary.hostname.clone().unwrap_or_default();
+                machine.ip = selected_ip.get_untracked();
+                machine.mac = group.primary.mac.clone();
+                state.draft_machine.set(machine);
+                state.registration.set(Some(RegistrationStage::Identity));
+            }>{if added { "Already added" } else { "Choose machine" }}</button>
+        </div>
+    }
 }
 
 #[component]
