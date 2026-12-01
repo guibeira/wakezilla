@@ -92,10 +92,14 @@ jobs:
           if [[ "${TARGET}" == *linux-musl* ]]; then
             cargo build --release --target "${TARGET}" --bin wakezilla
           else
+            features=desktop-tray
+            if [[ "$RUNNER_OS" == "Windows" || "$RUNNER_OS" == "macOS" ]]; then
+              features=client-window
+            fi
             cargo build --release --target "${TARGET}" \
               --bin wakezilla \
               --bin wakezilla-tray \
-              --features desktop-tray
+              --features "$features"
           fi
 
       - name: Build Linux musl tray helper

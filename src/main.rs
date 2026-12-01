@@ -14,14 +14,14 @@ mod dashboard_api;
 mod forward;
 mod proxy_server;
 mod scanner;
-mod service;
+use wakezilla::service;
 mod service_discovery;
 mod setup;
 mod shutdown_auth;
-mod system;
+use wakezilla::system;
 #[cfg(test)]
 mod test_support;
-mod tray;
+use wakezilla::tray;
 mod tui;
 mod update;
 mod web;
@@ -69,6 +69,12 @@ async fn main() -> Result<()> {
         }
         Commands::ClientServer(_args) => {
             let config = config::Config::load();
+            #[cfg(unix)]
+            if service::is_elevated() && config::config_path().is_file() {
+                if let Err(error) = config::ClientDetails::publish(&config) {
+                    tracing::warn!("Could not publish client settings for the desktop: {error}");
+                }
+            }
             log_config(&config);
             if let Err(e) = client_server::start(
                 config.server.client_port,

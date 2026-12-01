@@ -50,6 +50,13 @@ pub enum ServiceAction {
     Start,
     Stop,
     Restart,
+    /// Start the installed service at system boot.
+    EnableStartup,
+    /// Start the installed service only on request.
+    DisableStartup,
+    /// Make the client port and key status available to the desktop session.
+    #[value(hide = true)]
+    RefreshDetails,
     /// Report whether the service is running.
     Status,
     /// Show the service's logs (prints status first).
@@ -135,6 +142,11 @@ pub fn apply_with_key(
         .with_context(|| format!("failed to write config to {}", path.display()))?;
 
     service::install(mode, &exe, port).context("failed to install system service")?;
+    if mode == Mode::Client || service::is_installed(Mode::Client) {
+        if let Err(error) = config::ClientDetails::publish(&cfg) {
+            tracing::warn!("Could not publish client settings for the desktop: {error}");
+        }
+    }
 
     Ok(path)
 }
@@ -549,7 +561,15 @@ pub fn run_service(args: ServiceArgs) -> Result<()> {
             service::restart(mode).context("failed to restart service")?;
             println!("{} service restarted.", mode.subcommand());
         }
+        ServiceAction::EnableStartup | ServiceAction::DisableStartup => {
+            service::set_automatic_startup(mode, args.action == ServiceAction::EnableStartup)?;
+            println!("Service startup policy updated.");
+        }
         ServiceAction::Status => print_status(mode),
+        ServiceAction::RefreshDetails => {
+            anyhow::ensure!(mode == Mode::Client, "Client details require --mode client");
+            config::ClientDetails::refresh()?;
+        }
         ServiceAction::Logs => {
             print_status(mode);
             println!("--- logs ---");

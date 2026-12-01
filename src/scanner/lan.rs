@@ -5,7 +5,7 @@ use ipnetwork::{IpNetwork, Ipv4Network};
 use pnet::datalink::{self, NetworkInterface as Interface};
 use pnet::util::MacAddr;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr};
 use tokio::sync::{oneshot, Semaphore};
 
 const MIN_SCAN_PREFIX: u8 = 22;
@@ -34,13 +34,7 @@ fn subnets(ips: &[IpNetwork]) -> Vec<Ipv4Network> {
 }
 
 fn scan_interfaces() -> Vec<Interface> {
-    // UDP connect selects a source via the OS routing table without sending a packet.
-    let route_ip = (|| -> std::io::Result<IpAddr> {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
-        Ok(socket.local_addr()?.ip())
-    })()
-    .ok();
+    let route_ip = crate::system::route_ip();
     let mut interfaces: Vec<_> = datalink::interfaces()
         .into_iter()
         .filter(|iface| {

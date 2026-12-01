@@ -1,8 +1,13 @@
 //! OS-native system service installation for the `setup` subcommand.
 
 use anyhow::{anyhow, Context, Result};
-#[cfg(target_os = "windows")]
+#[cfg(any(
+    target_os = "windows",
+    all(target_os = "macos", feature = "client-window")
+))]
 use std::collections::VecDeque;
+#[cfg(all(target_os = "macos", feature = "client-window"))]
+use std::io::SeekFrom;
 #[cfg(target_os = "windows")]
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
@@ -302,7 +307,7 @@ fn macos_stdout_log(mode: Mode) -> String {
 }
 
 /// Path the daemon's stderr is redirected to (macOS). Tracing logs go here.
-fn macos_stderr_log(mode: Mode) -> String {
+pub fn macos_stderr_log(mode: Mode) -> String {
     format!("{MACOS_LOG_DIR}/{}.err.log", mode.launchd_label())
 }
 
@@ -310,6 +315,10 @@ fn macos_stderr_log(mode: Mode) -> String {
 // Platform-conditional: used by the systemd (Linux) / launchd (macOS) / Windows install paths; some are cfg'd out per-OS.
 #[allow(dead_code)]
 pub fn generate_launchd_plist(mode: Mode) -> String {
+    launchd_plist_with_startup(mode, true)
+}
+
+fn launchd_plist_with_startup(mode: Mode, automatic: bool) -> String {
     let [no_update_check, sub] = service_program_args(mode);
     let exe = macos_service_binary_path(mode);
     let exe = exe.to_string_lossy();
@@ -327,9 +336,9 @@ pub fn generate_launchd_plist(mode: Mode) -> String {
          \t\t<string>{sub}</string>\n\
          \t</array>\n\
          \t<key>RunAtLoad</key>\n\
-         \t<true/>\n\
+         \t<{automatic}/>\n\
          \t<key>KeepAlive</key>\n\
-         \t<true/>\n\
+         \t<{automatic}/>\n\
          \t<key>StandardOutPath</key>\n\
          \t<string>{out}</string>\n\
          \t<key>StandardErrorPath</key>\n\
@@ -348,7 +357,7 @@ pub fn generate_launchd_plist(mode: Mode) -> String {
 /// Return whether `plist` is exactly Wakezilla's canonical protected LaunchDaemon.
 #[allow(dead_code)]
 pub fn launchd_plist_uses_protected_binary(mode: Mode, plist: &str) -> bool {
-    plist == generate_launchd_plist(mode)
+    plist == generate_launchd_plist(mode) || plist == launchd_plist_with_startup(mode, false)
 }
 
 #[cfg(unix)]
@@ -892,7 +901,7 @@ fn ensure_unix_descriptor_uses_protected_binary(mode: Mode) -> Result<()> {
     #[cfg(target_os = "linux")]
     let canonical = generate_systemd_unit(mode);
     #[cfg(target_os = "macos")]
-    let canonical = generate_launchd_plist(mode);
+    let canonical = launchd_plist_with_startup(mode, automatic_startup(mode)?);
     validate_unix_service_files_at(&binary, &path, &canonical, 0, 0).with_context(|| {
         format!(
             "run `wakezilla setup --mode {} --port <port> --yes` to migrate {} to the protected binary",
@@ -1514,6 +1523,7 @@ fn validate_windows_protected_binary(mode: Mode) -> Result<PathBuf> {
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone, Copy, Default)]
 struct WindowsServiceUpdateState {
+    start_type: Option<windows_service::service::ServiceStartType>,
     was_installed: bool,
     was_running: bool,
     used_protected_binary: bool,
@@ -1565,6 +1575,7 @@ fn prepare_windows_service_for_binary_update(mode: Mode) -> Result<WindowsServic
     }
 
     Ok(WindowsServiceUpdateState {
+        start_type: Some(config.start_type),
         was_installed: true,
         was_running,
         used_protected_binary,
@@ -1588,7 +1599,7 @@ fn restore_windows_service_after_failed_update(
     }
 
     if service_configuration_changed {
-        install_windows_service(mode)
+        install_windows_service(mode, state.start_type)
             .context("restoring the prior protected Windows service definition")?;
     }
     configure_firewall(mode, port).context("restoring the protected Windows firewall rule")?;
@@ -1636,12 +1647,8 @@ pub fn is_elevated() -> bool {
     }
     #[cfg(windows)]
     {
-        // `net session` requires admin; non-zero exit if unprivileged.
-        Command::new("net")
-            .arg("session")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        // SAFETY: IsUserAnAdmin checks the current token and takes no arguments.
+        unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
     }
 }
 
@@ -1652,6 +1659,8 @@ pub fn is_elevated() -> bool {
 /// `source` is copied into the platform's fixed protected location before any
 /// service manager is configured. The protected copy is restored on failure.
 pub fn install(mode: Mode, source: &Path, port: u16) -> Result<()> {
+    #[cfg(unix)]
+    let automatic = !is_installed(mode) || automatic_startup(mode).unwrap_or(true);
     #[cfg(target_os = "windows")]
     let windows_state = prepare_windows_service_for_binary_update(mode)?;
     #[cfg(target_os = "windows")]
@@ -1683,7 +1692,9 @@ pub fn install(mode: Mode, source: &Path, port: u16) -> Result<()> {
             write_unix_service_descriptor(Path::new(&path), &unit)
                 .with_context(|| format!("writing {path}"))?;
             run("systemctl", &["daemon-reload"])?;
-            run("systemctl", &["enable", mode.service_name()])?;
+            if automatic {
+                run("systemctl", &["enable", mode.service_name()])?;
+            }
             restart(mode)?;
         }
         #[cfg(target_os = "macos")]
@@ -1691,7 +1702,7 @@ pub fn install(mode: Mode, source: &Path, port: u16) -> Result<()> {
             // Ensure the log directory exists so launchd can redirect stdout/stderr.
             prepare_unix_service_directory(Path::new(MACOS_LOG_DIR))
                 .with_context(|| format!("creating log dir {MACOS_LOG_DIR}"))?;
-            let plist = generate_launchd_plist(mode);
+            let plist = launchd_plist_with_startup(mode, automatic);
             let path = format!("/Library/LaunchDaemons/{}.plist", mode.launchd_label());
             write_unix_service_descriptor(Path::new(&path), &plist)
                 .with_context(|| format!("writing {path}"))?;
@@ -1703,7 +1714,10 @@ pub fn install(mode: Mode, source: &Path, port: u16) -> Result<()> {
         #[cfg(target_os = "windows")]
         {
             windows_service_configuration_changed = true;
-            install_windows_service(mode)?;
+            let startup = windows_state
+                .start_type
+                .filter(|kind| *kind == windows_service::service::ServiceStartType::OnDemand);
+            install_windows_service(mode, startup)?;
             start(mode)?;
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -2015,7 +2029,16 @@ pub fn start(mode: Mode) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        run("launchctl", &["load", "-w", &descriptor_path(mode)])
+        let job = format!("system/{}", mode.launchd_label());
+        if !Command::new("/bin/launchctl")
+            .args(["print", &job])
+            .output()?
+            .status
+            .success()
+        {
+            run("/bin/launchctl", &["load", "-w", &descriptor_path(mode)])?;
+        }
+        run("/bin/launchctl", &["kickstart", &job])
     }
     #[cfg(target_os = "windows")]
     {
@@ -2061,7 +2084,7 @@ pub fn restart(mode: Mode) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         run_ignore_err("launchctl", &["unload", &descriptor_path(mode)]);
-        run("launchctl", &["load", "-w", &descriptor_path(mode)])
+        start(mode)
     }
     #[cfg(target_os = "windows")]
     {
@@ -2073,6 +2096,105 @@ pub fn restart(mode: Mode) -> Result<()> {
         let _ = mode;
         Err(anyhow!("service control not supported on this OS"))
     }
+}
+
+/// Return the installed service's boot policy independently of its current state.
+pub fn automatic_startup(mode: Mode) -> Result<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_service::service::{ServiceAccess, ServiceStartType};
+        match open_windows_service(mode, ServiceAccess::QUERY_CONFIG)?
+            .query_config()?
+            .start_type
+        {
+            ServiceStartType::AutoStart => Ok(true),
+            ServiceStartType::OnDemand => Ok(false),
+            other => anyhow::bail!("Unsupported service startup type: {other:?}"),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let plist = std::fs::read_to_string(descriptor_path(mode))?;
+        if plist == generate_launchd_plist(mode) {
+            return Ok(true);
+        }
+        if plist == launchd_plist_with_startup(mode, false) {
+            return Ok(false);
+        }
+        anyhow::bail!("Unrecognized Wakezilla service descriptor")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let output = Command::new("systemctl")
+            .args(["is-enabled", mode.service_name()])
+            .output()?;
+        match output.stdout.trim_ascii() {
+            b"enabled" => Ok(true),
+            b"disabled" => Ok(false),
+            _ => anyhow::bail!("Could not determine service startup type"),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    anyhow::bail!("Service startup is not supported on this OS")
+}
+
+pub fn set_automatic_startup(mode: Mode, enabled: bool) -> Result<()> {
+    ensure_service_uses_protected_binary(mode)?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_service::service::ServiceAccess;
+        use windows_sys::Win32::System::Services::{
+            ChangeServiceConfigW, SERVICE_AUTO_START, SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
+        };
+        let service = open_windows_service(mode, ServiceAccess::CHANGE_CONFIG)?;
+        // SAFETY: the service owns this live handle. Null optional arguments and
+        // SERVICE_NO_CHANGE preserve every field except the start type.
+        let success = unsafe {
+            ChangeServiceConfigW(
+                service.raw_handle(),
+                SERVICE_NO_CHANGE,
+                if enabled {
+                    SERVICE_AUTO_START
+                } else {
+                    SERVICE_DEMAND_START
+                },
+                SERVICE_NO_CHANGE,
+                null(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                null(),
+            )
+        };
+        if success == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        run(
+            "systemctl",
+            &[
+                if enabled { "enable" } else { "disable" },
+                mode.service_name(),
+            ],
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // launchd reads the new policy at the next bootstrap. Changing this file
+        // leaves the currently loaded job alone, including a manually started job.
+        write_unix_service_descriptor(
+            Path::new(&descriptor_path(mode)),
+            &launchd_plist_with_startup(mode, enabled),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    anyhow::bail!("Service startup is not supported on this OS")
 }
 
 fn ensure_service_uses_protected_binary(mode: Mode) -> Result<()> {
@@ -2156,7 +2278,10 @@ fn open_windows_service(
 }
 
 #[cfg(target_os = "windows")]
-fn install_windows_service(mode: Mode) -> Result<()> {
+fn install_windows_service(
+    mode: Mode,
+    start_type: Option<windows_service::service::ServiceStartType>,
+) -> Result<()> {
     use std::ffi::OsString;
     use windows_service::service::{
         ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceType,
@@ -2172,7 +2297,7 @@ fn install_windows_service(mode: Mode) -> Result<()> {
         name: OsString::from(mode.service_name()),
         display_name: OsString::from(mode.service_display_name()),
         service_type: ServiceType::OWN_PROCESS,
-        start_type: ServiceStartType::AutoStart,
+        start_type: start_type.unwrap_or(ServiceStartType::AutoStart),
         error_control: ServiceErrorControl::Normal,
         executable_path: validate_windows_protected_binary(mode)?,
         launch_arguments: windows_service_program_args(mode)
@@ -2370,6 +2495,9 @@ fn run_windows_service_inner() -> Result<()> {
         match mode {
             Mode::Proxy => crate::proxy_server::start_with_shutdown(config, shutdown).await,
             Mode::Client => {
+                if let Err(error) = crate::config::ClientDetails::publish(&config) {
+                    tracing::warn!("Could not publish client settings for the desktop: {error}");
+                }
                 crate::client_server::start_with_shutdown(
                     config.server.client_port,
                     config.security.client_shutdown_key.clone(),
@@ -2462,7 +2590,9 @@ fn print_last_log_lines(path: &Path, line_count: u32) -> Result<()> {
         return Ok(());
     }
 
-    let tail = read_tail_for_lines(path, line_count)?;
+    let file =
+        std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let tail = read_log_tail(file, line_count)?;
     let contents = String::from_utf8_lossy(&tail);
     let lines: Vec<&str> = contents.lines().collect();
     let start = lines.len().saturating_sub(line_count as usize);
@@ -2472,27 +2602,24 @@ fn print_last_log_lines(path: &Path, line_count: u32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn read_tail_for_lines(path: &Path, line_count: u32) -> Result<Vec<u8>> {
+#[cfg(any(
+    target_os = "windows",
+    all(target_os = "macos", feature = "client-window")
+))]
+pub fn read_log_tail(mut file: std::fs::File, line_count: u32) -> Result<Vec<u8>> {
     const CHUNK_SIZE: u64 = 8192;
 
-    let mut file =
-        std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let mut remaining = file
-        .seek(SeekFrom::End(0))
-        .with_context(|| format!("failed to seek {}", path.display()))?;
+    let mut remaining = file.seek(SeekFrom::End(0))?;
     let mut newline_count = 0usize;
     let mut chunks = VecDeque::new();
 
     while remaining > 0 && newline_count <= line_count as usize {
         let read_len = remaining.min(CHUNK_SIZE);
         remaining -= read_len;
-        file.seek(SeekFrom::Start(remaining))
-            .with_context(|| format!("failed to seek {}", path.display()))?;
+        file.seek(SeekFrom::Start(remaining))?;
 
         let mut chunk = vec![0; read_len as usize];
-        file.read_exact(&mut chunk)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        file.read_exact(&mut chunk)?;
         newline_count += chunk.iter().filter(|byte| **byte == b'\n').count();
         chunks.push_front(chunk);
     }

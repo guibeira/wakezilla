@@ -169,13 +169,16 @@ jobs:
           printf '<!doctype html><html><head><title>wakezilla</title></head><body></body></html>\n' > target/frontend-dist/index.html
 
       - name: Run focused macOS desktop runtime tests
-        run: cargo test -p wakezilla --locked --features desktop-tray --lib tray::desktop::tests::macos_
+        run: cargo test -p wakezilla --locked --features client-window --lib tray::desktop::tests::macos_
+
+      - name: Test client window log filtering
+        run: cargo test -p wakezilla --locked --features client-window --bin wakezilla-tray
 
       - name: Check both macOS executables
-        run: cargo check -p wakezilla --locked --features desktop-tray --bin wakezilla --bin wakezilla-tray
+        run: cargo check -p wakezilla --locked --features client-window --bin wakezilla --bin wakezilla-tray
 
       - name: Build both macOS executables
-        run: cargo build -p wakezilla --locked --features desktop-tray --bin wakezilla --bin wakezilla-tray
+        run: cargo build -p wakezilla --locked --features client-window --bin wakezilla --bin wakezilla-tray
 
   windows:
     name: windows
@@ -269,12 +272,15 @@ jobs:
           retention-days: 7
 
       - name: Check Windows backend
-        run: cargo check -p wakezilla --all-targets --locked --features desktop-tray
+        run: cargo check -p wakezilla --all-targets --locked --features client-window
+
+      - name: Test client window log filtering
+        run: cargo test -p wakezilla --locked --features client-window --bin wakezilla-tray
 
       - name: Build and verify native Windows subsystems
         shell: pwsh
         run: |
-          cargo build -p wakezilla --locked --features desktop-tray --bin wakezilla --bin wakezilla-tray
+          cargo build -p wakezilla --locked --features client-window --bin wakezilla --bin wakezilla-tray
           $root = (Resolve-Path 'target/debug').Path
           function Get-Subsystem([string]$Path) {
             $stream = [IO.File]::OpenRead($Path)

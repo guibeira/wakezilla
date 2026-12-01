@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 /// Default configuration file path for machines database
 pub const DEFAULT_MACHINES_DB_PATH: &str = "machines.json";
 pub const DEFAULT_ACCESS_HISTORY_PATH: &str = "access_history.json";
+pub(crate) const CLIENT_DETAILS_FILE: &str = "client-details.json";
 
 /// Main configuration structure for the entire application
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -164,6 +165,49 @@ pub fn data_path(file_name: &str) -> PathBuf {
 /// Full path to the system config file.
 pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
+}
+
+/// Settings the desktop session can display while the service configuration is private.
+#[derive(Serialize, Deserialize)]
+pub struct ClientDetails {
+    pub port: u16,
+    pub key_configured: bool,
+}
+
+impl ClientDetails {
+    pub fn refresh() -> anyhow::Result<()> {
+        let path = config_path();
+        std::fs::File::open(&path)?;
+        let cfg = Config::load_from(&path)
+            .map_err(|_| anyhow::anyhow!("Could not read the client configuration"))?;
+        Ok(Self::publish(&cfg)?)
+    }
+
+    pub(crate) fn from_config(config: &Config) -> Self {
+        Self {
+            port: config.server.client_port,
+            key_configured: config
+                .security
+                .client_shutdown_key
+                .as_deref()
+                .is_some_and(|k| !k.is_empty()),
+        }
+    }
+
+    pub fn publish(config: &Config) -> std::io::Result<()> {
+        let dir = data_dir();
+        std::fs::create_dir_all(&dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(&mut tmp, &Self::from_config(config))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        }
+        tmp.persist(dir.join(CLIENT_DETAILS_FILE))?;
+        Ok(())
+    }
 }
 
 impl Config {
@@ -327,6 +371,17 @@ fn apply_windows_secret_file_security(path: &Path) -> Result<(), anyhow::Error> 
 
 #[cfg(test)]
 mod secret_file_tests {
+    #[test]
+    fn desktop_projection_contains_only_port_and_key_presence() {
+        let mut cfg = super::Config::default();
+        cfg.server.client_port = 4112;
+        cfg.security.client_shutdown_key = Some("fixture".into());
+        assert_eq!(
+            serde_json::to_value(super::ClientDetails::from_config(&cfg)).unwrap(),
+            serde_json::json!({"port": 4112, "key_configured": true})
+        );
+    }
+
     #[test]
     fn windows_secret_acl_allows_owner_system_and_administrators_only() {
         assert_eq!(

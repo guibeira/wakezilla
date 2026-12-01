@@ -4,6 +4,7 @@ resolver = "2"
 
 [features]
 default = []
+client-window = ["desktop-tray", "dep:gpui-kit", "dep:if-addrs", "dep:jiff"]
 desktop-tray = [
     "dep:arboard",
     "dep:gtk",
@@ -96,6 +97,9 @@ png = "0.18"
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets"], optional = true }
+jiff = { version = "1", optional = true }
+if-addrs = { version = "0.15", optional = true }
 arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"], optional = true }
 open = { version = "5.3.6", optional = true }
 tray-icon = { version = "0.24.1", default-features = false, features = ["gtk"], optional = true }
@@ -109,6 +113,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Services",
     "Win32_UI_Shell",
 ] }
 
@@ -116,6 +121,7 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["x11"], optional = true }
 gtk = { version = "0.18.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]

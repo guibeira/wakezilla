@@ -10,6 +10,36 @@ mod desktop;
 ))]
 pub use desktop::run;
 
+#[cfg(feature = "client-window")]
+pub use desktop::{control_client, ServiceControl};
+
+#[cfg(feature = "client-window")]
+pub fn client_settings() -> Option<crate::config::ClientDetails> {
+    use crate::config::{self, ClientDetails, Config};
+    let path = config::config_path();
+    if let Ok(file) = std::fs::File::open(config::data_path(config::CLIENT_DETAILS_FILE)) {
+        let current = match std::fs::metadata(&path).and_then(|m| m.modified()) {
+            Ok(config_time) => file
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t >= config_time),
+            // A Windows ACL can deny access to the private file's attributes.
+            Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+        };
+        if current {
+            if let Ok(details) = serde_json::from_reader(file) {
+                return Some(details);
+            }
+        }
+    }
+    // For older installs use a readable config, or let the user request elevation.
+    // The optional config loader alone would return defaults for a missing file.
+    std::fs::File::open(&path).ok()?;
+    Config::load_from(&path)
+        .ok()
+        .map(|cfg| ClientDetails::from_config(&cfg))
+}
+
 #[cfg(not(all(
     feature = "desktop-tray",
     any(target_os = "macos", target_os = "windows", target_os = "linux")
