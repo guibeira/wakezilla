@@ -6,7 +6,7 @@ use gpui_kit::component::{
     date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateRangePreset},
     h_flex,
     input::{Input, InputEvent, InputState},
-    v_flex, Disableable, Theme, ThemeMode,
+    v_flex, Disableable, Theme, ThemeMode, TitleBar,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -571,7 +571,23 @@ fn rule() -> Div {
 }
 
 impl Render for ClientWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = self.content(cx);
+        if cfg!(target_os = "linux")
+            && matches!(window.window_decorations(), Decorations::Client { .. })
+        {
+            v_flex()
+                .size_full()
+                .child(TitleBar::new().child("Wakezilla"))
+                .child(content.flex_1().min_h_0())
+        } else {
+            content
+        }
+    }
+}
+
+impl ClientWindow {
+    fn content(&self, cx: &mut Context<Self>) -> Div {
         let mut view = v_flex()
             .size_full()
             .px_6()
