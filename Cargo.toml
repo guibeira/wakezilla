@@ -21,7 +21,7 @@ codegen-units = 1
 
 [package]
 name = "wakezilla"
-version = "0.2.15"
+version = "0.2.16"
 edition = "2021"
 build = "build.rs"
 license = "MIT"
