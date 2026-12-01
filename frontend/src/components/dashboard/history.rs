@@ -622,6 +622,7 @@ pub fn HistoryPanel(
                                                             .get(index)
                                                             .cloned()
                                                             .unwrap_or_else(|| ("Service".into(), index));
+                                                        let tab_index = if count > 0 { 0 } else { -1 };
                                                         view! {
                                                             <span
                                                                 class="history-bar"
@@ -630,7 +631,7 @@ pub fn HistoryPanel(
                                                                     "var(--history-series-{})",
                                                                     color % 6,
                                                                 )
-                                                                tabindex=if count > 0 { 0 } else { -1 }
+                                                                tabindex=tab_index
                                                                 aria-label=format!("{name}: {count} accesses")
                                                                 title=""
                                                                 data-tooltip=format!("{name}: {count} accesses")
