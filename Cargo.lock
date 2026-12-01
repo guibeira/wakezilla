@@ -10536,7 +10536,7 @@ checksum = "317211a0dc0ceedd78fb2ca9a44aed3d7b9b26f81870d485c07122b4350673b7"
 
 [[package]]
 name = "wakezilla"
-version = "0.2.16"
+version = "0.2.17"
 dependencies = [
  "anyhow",
  "arboard",
