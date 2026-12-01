@@ -6,6 +6,10 @@ use pnet::datalink::{self, NetworkInterface as Interface};
 use pnet::util::MacAddr;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use tokio::sync::{oneshot, Semaphore};
+
+const MIN_SCAN_PREFIX: u8 = 22;
+static ARP_SCAN_SLOTS: Semaphore = Semaphore::const_new(2);
 
 fn subnets(ips: &[IpNetwork]) -> Vec<Ipv4Network> {
     let mut networks: Vec<_> = ips
@@ -24,6 +28,9 @@ fn subnets(ips: &[IpNetwork]) -> Vec<Ipv4Network> {
         }
     }
     unique
+        .into_iter()
+        .filter_map(|net| Ipv4Network::new(net.ip(), net.prefix().max(MIN_SCAN_PREFIX)).ok())
+        .collect()
 }
 
 fn scan_interfaces() -> Vec<Interface> {
@@ -85,14 +92,21 @@ pub(super) async fn scan(name: Option<&str>) -> Result<Vec<DiscoveredDevice>> {
             .next()
             .context("No active interface with an IPv4 LAN subnet")?,
     };
+    let permit = ARP_SCAN_SLOTS
+        .acquire()
+        .await
+        .context("LAN discovery is unavailable")?;
+    // Dropping the scan future closes the receiver even if the blocking worker is still running.
+    let (request, request_lifetime) = oneshot::channel();
     let peers = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _permit = permit;
         let mut peers = BTreeMap::new();
         let Some(mac) = iface.mac else {
             bail!("Interface has no MAC address")
         };
         for net in subnets(&iface.ips) {
             tracing::info!("Scanning {} on {}", net, iface.name);
-            for (ip, peer_mac) in arp::discover(&iface, net, mac)? {
+            for (ip, peer_mac) in arp::discover(&iface, net, mac, &request)? {
                 let (_, addresses) = peers
                     .entry(ip)
                     .or_insert_with(|| (net.ip(), BTreeSet::new()));
@@ -103,6 +117,7 @@ pub(super) async fn scan(name: Option<&str>) -> Result<Vec<DiscoveredDevice>> {
     })
     .await
     .context("Network scan task failed")??;
+    drop(request_lifetime);
 
     // Ordered buffering keeps numeric IP order even when DNS replies arrive out of order.
     Ok(stream::iter(peers)
@@ -208,6 +223,22 @@ mod tests {
             .collect();
         assert_eq!(peers.len(), 251);
         assert!(peers.contains(&Ipv4Addr::new(192, 168, 1, 1)));
+    }
+
+    #[test]
+    fn large_subnet_is_bounded_around_the_interface_ip_after_deduplication() {
+        let ips =
+            ["10.48.1.10/16", "10.79.149.199/8", "192.0.2.7/24"].map(|net| net.parse().unwrap());
+        let nets = subnets(&ips);
+        assert_eq!(
+            nets,
+            [
+                "10.79.149.199/22".parse().unwrap(),
+                "192.0.2.7/24".parse().unwrap()
+            ]
+        );
+        assert_eq!(nets[0].network(), Ipv4Addr::new(10, 79, 148, 0));
+        assert_eq!(nets[0].iter().count(), 1024);
     }
 
     #[test]

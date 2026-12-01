@@ -39,6 +39,10 @@ Set a machine's inactivity period to `0` to disable automatic shutdown while kee
 client authentication and manual shutdown. The dashboard activity list covers the
 current browser session. Per-service access history is available in each machine's dialog.
 
+Machine discovery scans up to 1,024 IPv4 addresses per subnet on the selected
+interface. On larger subnets it scans the `/22` block that contains the interface
+address. The dashboard request times out after three minutes.
+
 See [How Wakezilla works](https://wakezilla.dev/docs/getting-started/how-it-works/)
 for the architecture, network flow, and deployment model.
 

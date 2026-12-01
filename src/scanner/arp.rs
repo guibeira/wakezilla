@@ -1,5 +1,5 @@
 use super::lan::is_peer;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use ipnetwork::Ipv4Network;
 use pnet::datalink::{self, Channel, Config, NetworkInterface};
 use pnet::packet::arp::{ArpHardwareTypes, ArpOperations, ArpPacket, MutableArpPacket};
@@ -10,14 +10,22 @@ use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 type Neighbors = BTreeSet<(Ipv4Addr, MacAddr)>;
+
+fn check_request(request: &oneshot::Sender<()>) -> Result<()> {
+    ensure!(!request.is_closed(), "Network scan cancelled");
+    Ok(())
+}
 
 pub(super) fn discover(
     iface: &NetworkInterface,
     net: Ipv4Network,
     mac: MacAddr,
+    request: &oneshot::Sender<()>,
 ) -> Result<Neighbors> {
+    check_request(request)?;
     let config = Config {
         read_timeout: Some(Duration::from_millis(100)),
         write_timeout: Some(Duration::from_secs(1)),
@@ -28,7 +36,7 @@ pub(super) fn discover(
         Ok(_) => bail!("Interface does not support Ethernet discovery"),
         #[cfg(target_os = "linux")]
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            return kernel_neighbors(iface, net)
+            return kernel_neighbors(iface, net, request)
         }
         Err(err) => return Err(err).context("Cannot open the interface for ARP discovery"),
     };
@@ -40,6 +48,7 @@ pub(super) fn discover(
                     std::thread::sleep(Duration::from_millis(250));
                 }
                 for ip in net.iter().filter(|&ip| is_peer(net, &iface.ips, ip)) {
+                    check_request(request)?;
                     let frame = arp_request(mac, net.ip(), ip)?;
                     tx.send_to(&frame, None)
                         .context("ARP send buffer unavailable")?
@@ -52,6 +61,7 @@ pub(super) fn discover(
         let mut neighbors = Neighbors::new();
         let mut sent_at = None;
         loop {
+            check_request(request)?;
             if sender.is_finished()
                 && sent_at.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2)
             {
@@ -116,13 +126,18 @@ fn arp_reply(bytes: &[u8], source: Ipv4Addr, mac: MacAddr) -> Option<(Ipv4Addr, 
 }
 
 #[cfg(target_os = "linux")]
-fn kernel_neighbors(iface: &NetworkInterface, net: Ipv4Network) -> Result<Neighbors> {
+fn kernel_neighbors(
+    iface: &NetworkInterface,
+    net: Ipv4Network,
+    request: &oneshot::Sender<()>,
+) -> Result<Neighbors> {
     use std::net::UdpSocket;
     let socket = UdpSocket::bind((net.ip(), 0))?;
     socket2::SockRef::from(&socket)
         .bind_device(Some(iface.name.as_bytes()))
         .context("Cannot select the interface for neighbor discovery")?;
     socket.set_ttl(1)?;
+    socket.set_write_timeout(Some(Duration::from_secs(1)))?;
     let mut targets = net
         .iter()
         .filter(|&ip| is_peer(net, &iface.ips, ip))
@@ -132,6 +147,7 @@ fn kernel_neighbors(iface: &NetworkInterface, net: Ipv4Network) -> Result<Neighb
         // Keep pending ARP resolutions within the kernel neighbor table capacity.
         let batch: Vec<_> = targets.by_ref().take(256).collect();
         for &ip in &batch {
+            check_request(request)?;
             // An empty datagram to the discard port asks the kernel to resolve the MAC.
             socket
                 .send_to(&[], (ip, 9))
@@ -139,7 +155,10 @@ fn kernel_neighbors(iface: &NetworkInterface, net: Ipv4Network) -> Result<Neighb
             std::thread::sleep(Duration::from_millis(1));
         }
         // Linux retries unresolved ARP requests at roughly one-second intervals.
-        std::thread::sleep(Duration::from_secs(3));
+        for _ in 0..30 {
+            check_request(request)?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let table =
             std::fs::read_to_string("/proc/net/arp").context("Cannot read the Linux ARP table")?;
         neighbors.extend(
@@ -167,6 +186,24 @@ fn linux_neighbor(line: &str, interface: &str) -> Option<(Ipv4Addr, MacAddr)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_scan_stops_before_opening_the_interface() {
+        let mac = MacAddr::new(2, 0, 0, 0, 0, 1);
+        let net: Ipv4Network = "192.0.2.1/24".parse().unwrap();
+        let iface = NetworkInterface {
+            name: "fixture".into(),
+            description: String::new(),
+            index: 0,
+            mac: Some(mac),
+            ips: vec![net.into()],
+            flags: 0,
+        };
+        let (request, lifetime) = oneshot::channel();
+        drop(lifetime);
+        let error = discover(&iface, net, mac, &request).unwrap_err();
+        assert_eq!(error.to_string(), "Network scan cancelled");
+    }
 
     #[test]
     fn accepts_arp_replies_addressed_to_the_scanner() {

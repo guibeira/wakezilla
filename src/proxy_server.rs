@@ -463,10 +463,18 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn scan_network_handler(Query(params): Query<HashMap<String, String>>) -> impl IntoResponse {
+    const MAX_SCAN_DURATION: std::time::Duration = std::time::Duration::from_secs(180);
     let interface = params.get("interface").map(|s| s.as_str());
-    match scanner::NetworkInterface::scan_network_with_interface(interface).await {
-        Ok(devices) => Ok(Json(devices)),
-        Err(e) => {
+    let scan = scanner::NetworkInterface::scan_network_with_interface(interface);
+    match tokio::time::timeout(MAX_SCAN_DURATION, scan).await {
+        Ok(Ok(devices)) => Ok(Json(devices)),
+        Err(_) => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(
+                serde_json::json!({ "error": "Network scan exceeded the three-minute time limit" }),
+            ),
+        )),
+        Ok(Err(e)) => {
             error!("Network scan failed: {e:#}");
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
