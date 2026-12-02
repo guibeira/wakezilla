@@ -1,0 +1,120 @@
+name: SignPath Windows test
+
+on:
+  push:
+    branches: [ci/signpath-test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check test policy and read package version
+        id: version
+        shell: pwsh
+        env:
+          SIGNING_POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+        run: |
+          if ($env:SIGNING_POLICY -cne 'test-signing') {
+            throw 'This workflow requires the test-signing policy.'
+          }
+          $metadata = cargo metadata --no-deps --locked --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read Cargo metadata' }
+          $package = ($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'wakezilla'
+          "version=$($package.version)" >> $env:GITHUB_OUTPUT
+
+      - name: Install the frontend toolchain
+        run: rustup toolchain install nightly --profile minimal --target wasm32-unknown-unknown --allow-downgrade
+
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: trunk@0.21.14
+
+      - name: Build frontend
+        working-directory: frontend
+        env:
+          RUSTUP_TOOLCHAIN: nightly
+        run: trunk build --release
+
+      - name: Build both Windows executables
+        shell: pwsh
+        env:
+          WAKEZILLA_USE_PREBUILT_FRONTEND: '1'
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          ./scripts/release/build-windows.ps1 -Release -Version $env:PACKAGE_VERSION
+          foreach ($name in 'wakezilla.exe', 'wakezilla-tray.exe') {
+            $info = (Get-Item "target/x86_64-pc-windows-msvc/release/$name").VersionInfo
+            if ($info.ProductName -cne 'Wakezilla' -or $info.ProductVersion -cne $env:PACKAGE_VERSION) {
+              throw "Unexpected product name or version for $name"
+            }
+          }
+
+      - name: Upload both executables for signing
+        id: unsigned
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-windows
+          path: |
+            target/x86_64-pc-windows-msvc/release/wakezilla.exe
+            target/x86_64-pc-windows-msvc/release/wakezilla-tray.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sign with the test certificate
+        id: signing
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: initial
+          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
+          parameters: |
+            version: ${{ toJSON(needs.build.outputs.version) }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed
+
+      - name: Verify both test signatures
+        shell: bash
+        env:
+          REQUEST_URL: ${{ steps.signing.outputs.signing-request-web-url }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y osslsigncode
+          cd "$RUNNER_TEMP"
+          signed="$GITHUB_WORKSPACE/signed"
+          osslsigncode extract-signature -pem -in "$signed/wakezilla.exe" -out signature.pem
+          openssl pkcs7 -in signature.pem -print_certs -out test-chain.pem
+          for exe in wakezilla.exe wakezilla-tray.exe; do
+            osslsigncode verify -CAfile test-chain.pem -in "$signed/$exe"
+          done
+          echo "Verified both Windows test signatures. [SignPath signing request]($REQUEST_URL)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save signed test binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-signed-windows
+          path: |
+            signed/wakezilla.exe
+            signed/wakezilla-tray.exe
+          if-no-files-found: error
+          retention-days: 7
