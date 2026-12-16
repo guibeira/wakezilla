@@ -169,6 +169,19 @@ pub async fn start(config: crate::config::Config) -> Result<()> {
     start_with_shutdown(config, shutdown_signal()).await
 }
 
+#[cfg(target_os = "macos")]
+pub async fn serve_lan_discovery(port: u16) -> Result<()> {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+    info!(
+        "LAN discovery listening on http://{}",
+        listener.local_addr()?
+    );
+    axum::serve(listener, lan_discovery_routes())
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
 pub async fn start_with_shutdown(
     config: crate::config::Config,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
@@ -304,8 +317,7 @@ pub fn api_routes(state: AppState) -> Router {
         .merge(crate::service_discovery::api::routes())
         .merge(crate::dashboard_api::routes())
         .merge(crate::service_discovery::icons::routes())
-        .route("/api/interfaces", get(list_interfaces_handler))
-        .route("/api/scan", get(scan_network_handler))
+        .merge(lan_discovery_routes())
         .route(
             "/api/machines",
             get(show_machines_api).post(add_machine_api),
@@ -336,6 +348,12 @@ pub fn api_routes(state: AppState) -> Router {
 }
 
 type ShutdownSetupError = (axum::http::StatusCode, Json<serde_json::Value>);
+
+fn lan_discovery_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
+    Router::new()
+        .route("/api/interfaces", get(list_interfaces_handler))
+        .route("/api/scan", get(scan_network_handler))
+}
 
 fn shutdown_setup_error(status: StatusCode, message: &str) -> ShutdownSetupError {
     (status, Json(serde_json::json!({ "error": message })))

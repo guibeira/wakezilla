@@ -122,6 +122,13 @@ pub enum Commands {
     Send(SendArgs),
     /// Start proxy server
     ProxyServer(ServeArgs),
+    /// Serve LAN discovery on localhost for a Docker dashboard
+    #[cfg(target_os = "macos")]
+    LanDiscovery {
+        /// Port to listen on
+        #[arg(long, default_value_t = 3002)]
+        port: u16,
+    },
     /// Start a client server
     ClientServer(ClientServerArgs),
     /// Start the terminal UI against a running proxy server

@@ -67,6 +67,8 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        #[cfg(target_os = "macos")]
+        Commands::LanDiscovery { port } => proxy_server::serve_lan_discovery(port).await?,
         Commands::ClientServer(_args) => {
             let config = config::Config::load();
             #[cfg(unix)]
