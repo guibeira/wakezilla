@@ -83,6 +83,25 @@ broadcasts may also stay inside the virtual network.
 
 [Read the Wakezilla documentation](https://wakezilla.dev/docs/).
 
+### Log timestamps
+
+Wakezilla writes RFC 3339 timestamps in the system's local time zone. On Linux,
+including Docker, set `TZ` to an IANA time zone such as `Etc/UTC`,
+`America/Sao_Paulo`, or `Asia/Kathmandu` to choose a zone.
+
+Set `WAKEZILLA__LOG__TIMESTAMP_FORMAT` to a [strftime pattern](https://docs.rs/chrono/latest/chrono/format/strftime/)
+to customize how timestamps appear. An unset or empty value uses RFC 3339.
+Keep the default format on client services that use the desktop log viewer's
+time and level columns or date filters.
+
+For Docker Compose, add these values to the Wakezilla service's `environment` section.
+
+```yaml
+environment:
+  TZ: "America/Sao_Paulo"
+  WAKEZILLA__LOG__TIMESTAMP_FORMAT: "%d/%m/%Y %H:%M:%S%.3f %:z"
+```
+
 ## Development
 
 Wakezilla is a Rust workspace with a Leptos frontend. Run Rust tooling directly:
