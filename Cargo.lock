@@ -10543,6 +10543,7 @@ dependencies = [
  "arboard",
  "axum",
  "base64 0.22.1",
+ "chrono",
  "clap",
  "config 0.14.1",
  "crossterm",
