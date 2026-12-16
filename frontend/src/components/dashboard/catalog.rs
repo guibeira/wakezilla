@@ -1,5 +1,6 @@
 use super::{
     browser,
+    history::service_activity_href,
     state::{DashboardRoute, DashboardState, MachineStatus},
     widgets::{ErrorMessage, Icon, ModalHeader, ServiceDescription, ServiceFavicon},
 };
@@ -122,14 +123,19 @@ pub fn MachineGlyph(
             class:large=large
             class:online=move || status() == MachineStatus::Online
             class:unreachable=move || status() == MachineStatus::Unreachable
-            class:checking=move || {
-                matches!(status(), MachineStatus::Checking | MachineStatus::Error)
-            }
+            class:checking=move || status() == MachineStatus::Checking
             role="img"
             aria-label=move || status().label()
             title=move || status().label()
         >
             <Icon name="server" />
+            <Show when=move || status() == MachineStatus::Checking>
+                <svg class="machine-check-trail" aria-hidden="true" focusable="false">
+                    <rect class="trail-tail" width="100%" height="100%" rx="26%" pathLength="100" />
+                    <rect class="trail-body" width="100%" height="100%" rx="26%" pathLength="100" />
+                    <rect class="trail-tip" width="100%" height="100%" rx="26%" pathLength="100" />
+                </svg>
+            </Show>
         </span>
     }
 }
@@ -154,6 +160,8 @@ pub fn ServiceCard(
         wakezilla_common::known_service_icon(service.service_kind.as_deref(), service.target_port);
 
     let local_port = service.local_port;
+    let activity_href = service_activity_href(&machine.mac, local_port);
+    let activity_label = format!("View activity for {service_name}");
     let fallback = fallback_icon(service.protocol);
     let custom_icon = service.icon_url.clone();
     let description = service.description.clone();
@@ -200,6 +208,11 @@ pub fn ServiceCard(
 
             <ServiceAccess state address=proxy web direct=false service_name=service_name.clone() />
             <ServiceAccess state address=direct web direct=true service_name />
+            <a class="service-activity-link" href=activity_href aria-label=activity_label>
+                <Icon name="activity" />
+                <span>"View activity"</span>
+                <Icon name="chevron" />
+            </a>
         </article>
     }
 }

@@ -217,6 +217,7 @@ fn MachineDashboard(
                 <HistoryPanel
                     mac=mac.get_value()
                     show_back=false
+                    sync_service_query=true
                     on_back=Callback::new(move |()| state.go(route("services")))
                 />
             </section>
