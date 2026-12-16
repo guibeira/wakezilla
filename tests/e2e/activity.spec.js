@@ -26,8 +26,14 @@ test('opens service activity with the saved service selected from either catalog
   const expectSelected = async (service) => {
     await expect(picker).toHaveText(`${service.name} · ${service.local_port}`);
     await expect(page.locator('#activity-period')).toHaveValue('today');
-    await expect(legend).toHaveText([service.name]);
-    await expect(visits).toHaveCount(counts.get(service.local_port));
+    const expectedVisits = counts.get(service.local_port);
+    if (expectedVisits === 0) {
+      await expect(page.getByText('No access records yet.', { exact: true })).toBeVisible();
+      await expect(legend).toHaveCount(0);
+    } else {
+      await expect(legend).toHaveText([service.name]);
+    }
+    await expect(visits).toHaveCount(expectedVisits);
     for (const row of await visits.all()) {
       await expect(row.locator('td').first()).toHaveText(service.name);
     }
@@ -68,9 +74,8 @@ test('opens service activity with the saved service selected from either catalog
   // A saved service without visits in the selected period is still a valid filter.
   await page.getByRole('link', { name: 'Services', exact: true }).click();
   await serviceLink(ssh).click();
-  await expect(picker).toHaveText(`SSH · ${ssh.local_port}`);
+  await expectSelected(ssh);
   await expect(page.locator('.activity-summary strong')).toHaveText('0');
-  await expect(visits).toHaveCount(0);
 
   await page.goto(`${deepLink.origin}${deepLink.pathname}?service=not-a-port&service=0&service=65536`);
   await expect(picker).toHaveText('All services');

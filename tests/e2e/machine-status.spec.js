@@ -17,11 +17,22 @@ test('automatically animates only the checking border without an opt-in', async 
     await page.goto(`${app.base}/machines`);
     const glyph = page.getByRole('img', { name: 'Checking...', exact: true }).first();
     const tip = glyph.locator('.trail-tip');
+    const expectRunning = async () => {
+      const playbackTime = () => tip.evaluate(el => {
+        const orbit = el.getAnimations().find(a => a.animationName === 'machine-check-orbit');
+        return orbit?.playState === 'running' && typeof orbit.currentTime === 'number'
+          ? orbit.currentTime : -1;
+      });
+      await expect.poll(playbackTime).toBeGreaterThanOrEqual(0);
+      const initialTime = await playbackTime();
+      await expect.poll(playbackTime).toBeGreaterThan(initialTime);
+    };
     const optIn = page.getByRole('checkbox', { name: 'Animate status checks', exact: true });
     await expect(optIn).toHaveCount(0);
     await expect(tip).toBeVisible();
     await expect(glyph).toHaveCSS('border-top-style', 'solid');
     await expect(tip).toHaveCSS('animation-duration', '2.3s');
+    await expectRunning();
     // A discrete jump by a full perimeter changes the computed offset but looks stationary.
     for (const [quarter, expectedSide] of ['right', 'bottom', 'left', 'top'].entries()) {
       await glyph.evaluate(async (el, time) => {
@@ -59,6 +70,7 @@ test('automatically animates only the checking border without an opt-in', async 
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     await page.reload();
     await expect(tip).toHaveCSS('animation-name', 'machine-check-orbit');
+    await expectRunning();
     await expect(optIn).toHaveCount(0);
   } finally {
     release();
