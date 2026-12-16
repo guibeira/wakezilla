@@ -265,6 +265,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Publish AMD64 and ARM64 images
+        id: docker-publish
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -274,6 +275,14 @@ jobs:
           tags: ${{ steps.docker-meta.outputs.tags }}
           labels: ${{ steps.docker-meta.outputs.labels }}
           push: true
+
+      - name: Verify published Docker platforms
+        env:
+          DIGEST: ${{ steps.docker-publish.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect --raw "guibeira/wakezilla@$DIGEST" |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture]
+                   | contains(["amd64", "arm64"])'
 
   publish-homebrew:
     needs: release
