@@ -1,9 +1,14 @@
 use anyhow::{Context, Result};
+use chrono::format::{Item, StrftimeItems};
+use chrono::Local;
 use clap::Parser;
+use std::env::{self, VarError};
+use std::fmt::{self, Write as _};
 use std::io::Write;
 use std::path::PathBuf;
 use tracing::{error, info, instrument};
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::{format::Writer, time::FormatTime};
 
 mod access_log;
 mod api_models;
@@ -35,7 +40,7 @@ use cli::{handle_send_command, should_check_for_updates, Cli, Commands};
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    init_tracing(tracing_log_path(&cli));
+    init_tracing(tracing_log_path(&cli))?;
 
     if should_check_for_updates(&cli) {
         if let Err(e) = update::warn_if_update_available(env!("CARGO_PKG_VERSION")).await {
@@ -178,14 +183,54 @@ impl<'a> MakeWriter<'a> for TracingWriter {
     }
 }
 
-fn init_tracing(log_path: Option<PathBuf>) {
+const TIMESTAMP_FORMAT_ENV: &str = "WAKEZILLA__LOG__TIMESTAMP_FORMAT";
+
+struct LogTimestamp(Vec<Item<'static>>);
+
+impl LogTimestamp {
+    fn from_env() -> Result<Self> {
+        let format = match env::var(TIMESTAMP_FORMAT_ENV) {
+            Ok(format) if !format.is_empty() => format,
+            Ok(_) | Err(VarError::NotPresent) => "%+".to_owned(),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("{TIMESTAMP_FORMAT_ENV} must be valid UTF-8"));
+            }
+        };
+        let invalid_format = || format!("{TIMESTAMP_FORMAT_ENV} must be a valid strftime format");
+        let items = StrftimeItems::new(&format)
+            .parse_to_owned()
+            .with_context(invalid_format)?;
+
+        // Some directives can parse a timestamp but can't format one.
+        write!(
+            String::new(),
+            "{}",
+            Local::now().format_with_items(items.iter())
+        )
+        .with_context(invalid_format)?;
+
+        Ok(Self(items))
+    }
+}
+
+impl FormatTime for LogTimestamp {
+    fn format_time(&self, writer: &mut Writer<'_>) -> fmt::Result {
+        write!(writer, "{}", Local::now().format_with_items(self.0.iter()))
+    }
+}
+
+fn init_tracing(log_path: Option<PathBuf>) -> Result<()> {
     let env_filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
 
     tracing_subscriber::fmt()
+        .with_timer(LogTimestamp::from_env()?)
         .with_writer(TracingWriter { log_path })
         .with_env_filter(env_filter)
         .init();
+
+    Ok(())
 }
 
 fn log_config(config: &config::Config) {
