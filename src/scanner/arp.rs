@@ -38,15 +38,6 @@ pub(super) fn discover(
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
             return kernel_neighbors(iface, net, request)
         }
-        #[cfg(target_os = "macos")]
-        Err(err)
-            if matches!(
-                err.kind(),
-                ErrorKind::PermissionDenied | ErrorKind::NotFound
-            ) =>
-        {
-            return kernel_neighbors(iface, net, request)
-        }
         Err(err) => return Err(err).context("Cannot open the interface for ARP discovery"),
     };
 
@@ -134,7 +125,7 @@ fn arp_reply(bytes: &[u8], source: Ipv4Addr, mac: MacAddr) -> Option<(Ipv4Addr, 
     .then(|| (arp.get_sender_proto_addr(), peer))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn kernel_neighbors(
     iface: &NetworkInterface,
     net: Ipv4Network,
@@ -142,14 +133,9 @@ fn kernel_neighbors(
 ) -> Result<Neighbors> {
     use std::net::UdpSocket;
     let socket = UdpSocket::bind((net.ip(), 0))?;
-    let socket_ref = socket2::SockRef::from(&socket);
-    #[cfg(target_os = "linux")]
-    let binding = socket_ref.bind_device(Some(iface.name.as_bytes()));
-    #[cfg(target_os = "macos")]
-    let binding = socket_ref.bind_device_by_index_v4(Some(
-        std::num::NonZeroU32::new(iface.index).context("Invalid interface index")?,
-    ));
-    binding.context("Cannot select the interface for neighbor discovery")?;
+    socket2::SockRef::from(&socket)
+        .bind_device(Some(iface.name.as_bytes()))
+        .context("Cannot select the interface for neighbor discovery")?;
     socket.set_ttl(1)?;
     socket.set_write_timeout(Some(Duration::from_secs(1)))?;
     let mut targets = net
@@ -163,32 +149,22 @@ fn kernel_neighbors(
         for &ip in &batch {
             check_request(request)?;
             // An empty datagram to the discard port asks the kernel to resolve the MAC.
-            match socket.send_to(&[], (ip, 9)) {
-                Ok(_) => {}
-                #[cfg(target_os = "macos")]
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(libc::EHOSTDOWN | libc::EHOSTUNREACH)
-                    ) => {}
-                Err(err) => return Err(err).context("Failed to request LAN neighbor resolution"),
-            }
+            socket
+                .send_to(&[], (ip, 9))
+                .context("Failed to request LAN neighbor resolution")?;
             std::thread::sleep(Duration::from_millis(1));
         }
-        // Give the kernel time to resolve or retry outstanding neighbors.
+        // Linux retries unresolved ARP requests at roughly one-second intervals.
         for _ in 0..30 {
             check_request(request)?;
             std::thread::sleep(Duration::from_millis(100));
         }
-        #[cfg(target_os = "linux")]
         let table =
             std::fs::read_to_string("/proc/net/arp").context("Cannot read the Linux ARP table")?;
-        #[cfg(target_os = "macos")]
-        let table = macos_arp_table(&iface.name)?;
         neighbors.extend(
             table
                 .lines()
-                .filter_map(|line| kernel_neighbor(line, &iface.name))
+                .filter_map(|line| linux_neighbor(line, &iface.name))
                 .filter(|(ip, _)| batch.binary_search(ip).is_ok()),
         );
     }
@@ -196,7 +172,7 @@ fn kernel_neighbors(
 }
 
 #[cfg(target_os = "linux")]
-fn kernel_neighbor(line: &str, interface: &str) -> Option<(Ipv4Addr, MacAddr)> {
+fn linux_neighbor(line: &str, interface: &str) -> Option<(Ipv4Addr, MacAddr)> {
     let mut fields = line.split_whitespace();
     let ip = fields.next()?.parse().ok()?;
     let _hardware = fields.next()?;
@@ -204,37 +180,6 @@ fn kernel_neighbor(line: &str, interface: &str) -> Option<(Ipv4Addr, MacAddr)> {
     let mac: MacAddr = fields.next()?.parse().ok()?;
     let device = fields.nth(1)?;
     (device == interface && flags & 0x2 != 0 && !mac.is_zero() && mac.is_unicast())
-        .then_some((ip, mac))
-}
-
-#[cfg(target_os = "macos")]
-fn macos_arp_table(interface: &str) -> Result<String> {
-    let output = std::process::Command::new("/usr/sbin/arp")
-        .args(["-an", "-i", interface])
-        .output()
-        .context("Cannot read the macOS ARP table")?;
-    ensure!(
-        output.status.success(),
-        "Cannot read the macOS ARP table: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    String::from_utf8(output.stdout).context("Invalid macOS ARP table output")
-}
-
-#[cfg(target_os = "macos")]
-fn kernel_neighbor(line: &str, interface: &str) -> Option<(Ipv4Addr, MacAddr)> {
-    let mut fields = line.split_whitespace();
-    let ip = fields
-        .nth(1)?
-        .strip_prefix('(')?
-        .strip_suffix(')')?
-        .parse()
-        .ok()?;
-    let at = fields.next()?;
-    let mac: MacAddr = fields.next()?.parse().ok()?;
-    let on = fields.next()?;
-    let device = fields.next()?;
-    (at == "at" && on == "on" && device == interface && !mac.is_zero() && mac.is_unicast())
         .then_some((ip, mac))
 }
 
@@ -291,7 +236,7 @@ mod tests {
         ];
         let neighbors: Neighbors = lines
             .iter()
-            .filter_map(|l| kernel_neighbor(l, "lan"))
+            .filter_map(|l| linux_neighbor(l, "lan"))
             .collect();
         assert_eq!(
             neighbors
@@ -299,28 +244,6 @@ mod tests {
                 .map(|(ip, _)| ip.to_string())
                 .collect::<Vec<_>>(),
             ["10.0.0.2", "10.0.0.2", "10.0.0.3"]
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn neighbor_table_reads_only_resolved_unicast_macs_on_the_requested_interface() {
-        let lines = [
-            "? (192.0.2.1) at 2:a:0:ab:1:f on en0 ifscope [ethernet]",
-            "? (192.0.2.2) at (incomplete) on en0 ifscope [ethernet]",
-            "? (192.0.2.3) at 2:a:0:ab:1:f on en1 ifscope [ethernet]",
-            "? (192.0.2.4) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]",
-        ];
-        let neighbors: Neighbors = lines
-            .iter()
-            .filter_map(|line| kernel_neighbor(line, "en0"))
-            .collect();
-        assert_eq!(
-            neighbors,
-            Neighbors::from([(
-                "192.0.2.1".parse().unwrap(),
-                MacAddr::new(2, 10, 0, 171, 1, 15)
-            )])
         );
     }
 }

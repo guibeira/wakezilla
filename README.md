@@ -70,18 +70,14 @@ docker run -d --name wakezilla --network host \
 
 Open the dashboard on port `3000` of the Docker host. Host networking on Linux
 gives the scanner access to the host's LAN interfaces and lets Wake-on-LAN send
-broadcasts on the LAN. The application can discover neighbors without raw socket
-access on recent Linux kernels. Standard Docker bridge networking limits ARP
-discovery to the container network. Docker Desktop host networking on macOS and
-Windows supports TCP and UDP, while the physical LAN interfaces stay outside the
-container. Use native Linux Docker Engine for LAN broadcast Wake-on-LAN.
+broadcasts on the LAN. On Unraid, choose **Host** as the network type. In the
+dashboard, select the interface with your LAN address. Standard Docker bridge
+networking limits ARP discovery to the container network.
 
-On macOS, run `wakezilla lan-discovery` on the host to provide IPv4 device
-discovery to a Docker dashboard. In the dashboard's reverse proxy running in
-Docker, forward `/api/interfaces` and `/api/scan` to
-`http://host.docker.internal:3002`. Route the remaining requests to the Wakezilla
-container. The macOS discovery process listens on localhost and can use the
-system ARP cache when packet capture is unavailable.
+**Docker Desktop on macOS and Windows** supports the dashboard and manual
+machine entry. Even with [host networking](https://docs.docker.com/engine/network/drivers/host/#limitations)
+enabled, ARP discovery cannot see devices on the physical LAN. Wake-on-LAN
+broadcasts may also stay inside the virtual network.
 
 ## Docs
 
