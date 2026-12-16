@@ -57,6 +57,28 @@ service setup, and the first machine configuration:
 2. Follow the [quick start](https://wakezilla.dev/docs/getting-started/quick-start/).
 3. Open the [web dashboard guide](https://wakezilla.dev/docs/guides/web-dashboard/).
 
+### Docker on Linux
+
+Docker Hub releases are built for `linux/amd64` and `linux/arm64`. To pin a
+deployment, use `guibeira/wakezilla:<version>`. The `latest` tag tracks stable
+releases.
+
+```bash
+docker run -d --name wakezilla --network host \
+  -v wakezilla-data:/opt/wakezilla guibeira/wakezilla:latest
+```
+
+Open the dashboard on port `3000` of the Docker host. Host networking on Linux
+gives the scanner access to the host's LAN interfaces and lets Wake-on-LAN send
+broadcasts on the LAN. On Unraid, choose **Host** as the network type. In the
+dashboard, select the interface with your LAN address. Standard Docker bridge
+networking limits ARP discovery to the container network.
+
+**Docker Desktop on macOS and Windows** supports the dashboard and manual
+machine entry. Even with [host networking](https://docs.docker.com/engine/network/drivers/host/#limitations)
+enabled, ARP discovery cannot see devices on the physical LAN. Wake-on-LAN
+broadcasts may also stay inside the virtual network.
+
 ## Docs
 
 [Read the Wakezilla documentation](https://wakezilla.dev/docs/).
@@ -123,6 +145,9 @@ checks that must reuse the compiled assets.
 The skipped scanner test sends real requests on the local network. Run it separately
 only when a live scan is intended. Desktop tray checks with `--all-features` require
 the platform's GTK dependencies on Linux.
+
+The release workflow publishes images using the `DOCKERHUB_TOKEN` repository
+secret, which needs write access to `guibeira/wakezilla` on Docker Hub.
 
 Issues and pull requests are welcome. Please include tests for behavior changes
 and keep the standard checks green.

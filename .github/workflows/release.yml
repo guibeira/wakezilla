@@ -202,6 +202,88 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  publish-docker:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Linux release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*-unknown-linux-musl
+          path: target/docker-archives
+          merge-multiple: true
+
+      - name: Stage Wakezilla binaries
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -eu
+          mkdir -p target/docker-release/amd64 target/docker-release/arm64
+          tar -xzf "target/docker-archives/wakezilla-$VERSION-x86_64-unknown-linux-musl.tar.gz" \
+            -C target/docker-release/amd64 wakezilla
+          tar -xzf "target/docker-archives/wakezilla-$VERSION-aarch64-unknown-linux-musl.tar.gz" \
+            -C target/docker-release/arm64 wakezilla
+
+      - name: Set up ARM64 emulation
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the AMD64 test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-contexts: wakezilla-release=./target/docker-release
+          target: release-image
+          platforms: linux/amd64
+          tags: wakezilla:release-test
+          load: true
+
+      - name: Test LAN discovery from the Docker image
+        run: sh scripts/test-docker-network.sh wakezilla:release-test
+
+      - name: Generate Docker release tags
+        id: docker-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: guibeira/wakezilla
+          tags: type=semver,pattern={{version}}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: guibeira
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Publish AMD64 and ARM64 images
+        id: docker-publish
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-contexts: wakezilla-release=./target/docker-release
+          target: release-image
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.docker-meta.outputs.tags }}
+          labels: ${{ steps.docker-meta.outputs.labels }}
+          push: true
+
+      - name: Verify published Docker platforms
+        env:
+          DIGEST: ${{ steps.docker-publish.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect --raw "guibeira/wakezilla@$DIGEST" |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture]
+                   | contains(["amd64", "arm64"])'
+
   publish-homebrew:
     needs: release
     # Homebrew should track stable releases only.
