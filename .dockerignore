@@ -1,3 +1,5 @@
+/.git
+/.worktrees
 /target
 frontend/target
 **/node_modules
