@@ -1,25 +1,25 @@
 class Wakezilla < Formula
   desc "Wake-on-LAN proxy server written in Rust"
   homepage "https://github.com/guibeira/wakezilla"
-  version "0.2.17"
+  version "0.2.18"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/guibeira/wakezilla/releases/download/v0.2.17/wakezilla-0.2.17-aarch64-apple-darwin.tar.gz"
-      sha256 "dac625a10164ae717256bbed6223c697f8bc4cfa051881dcf7f83fc07e014180"
+      url "https://github.com/guibeira/wakezilla/releases/download/v0.2.18/wakezilla-0.2.18-aarch64-apple-darwin.tar.gz"
+      sha256 "98774c4a20595c3c8d397f3650901dab04e7b9dd1b162a3d6d36b162762227fb"
     else
-      url "https://github.com/guibeira/wakezilla/releases/download/v0.2.17/wakezilla-0.2.17-x86_64-apple-darwin.tar.gz"
-      sha256 "698d8c4614073af004c79f9433076a7a2b5eb52538e150d00e3e5dfcef4c1bd3"
+      url "https://github.com/guibeira/wakezilla/releases/download/v0.2.18/wakezilla-0.2.18-x86_64-apple-darwin.tar.gz"
+      sha256 "5b9b825af7d30c283e12279ecff7892e1d41b2b894fa7da64e0c3aef65a83379"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/guibeira/wakezilla/releases/download/v0.2.17/wakezilla-0.2.17-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "3beba22355f11b999ac965d8c1dc0ee8881b30b9f0145ca470c6ecc14be94876"
+      url "https://github.com/guibeira/wakezilla/releases/download/v0.2.18/wakezilla-0.2.18-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "c6e6d752f27ce2fc7e499d84c26a45dd8e00c092abe7bd084b3c81fa3f3e6b0c"
     else
-      url "https://github.com/guibeira/wakezilla/releases/download/v0.2.17/wakezilla-0.2.17-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "6f60c0c99918e818672ad833366959896318d10e3991cd013905a45fdd51570d"
+      url "https://github.com/guibeira/wakezilla/releases/download/v0.2.18/wakezilla-0.2.18-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "16ca46185143f7d9dd8995bbd953dd15506c6d0fd417e5d2081ddbdaae2b4248"
     end
   end
 
