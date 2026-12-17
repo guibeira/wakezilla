@@ -2,6 +2,90 @@ const { test, expect } = require('./fixtures');
 
 test.use({ scenario: 'activity' });
 
+// Use the browser's local calendar day, including when the fixture straddles midnight.
+async function todayVisitCounts(page, app) {
+  const mac = app.fixture.machines[0].mac;
+  const response = await page.request.get(`${app.base}/api/machines/${encodeURIComponent(mac)}/access-history`);
+  expect(response.ok()).toBeTruthy();
+  const { services } = await response.json();
+  const midnight = await page.evaluate(() => new Date().setHours(0, 0, 0, 0));
+  const counts = new Map(services.map(s => [s.local_port, s.timestamps.filter(t => t >= midnight && t <= Date.now()).length]));
+  return { counts, total: [...counts.values()].reduce((a, b) => a + b, 0) };
+}
+
+
+test('opens service activity with the saved service selected from either catalog', async ({ page, app }) => {
+  const { base, fixture } = app;
+  const { counts, total } = await todayVisitCounts(page, app);
+  const [plex, grafana, ssh] = fixture.machines[0].port_forwards;
+  const serviceLink = (service) =>
+    page.getByRole('link', { name: `View activity for ${service.name}`, exact: true });
+  const picker = page.locator('#activity-service');
+  const legend = page.locator('.history-service-legend > span');
+  const visits = page.locator('.recent-visits tbody tr');
+  const expectSelected = async (service) => {
+    await expect(picker).toHaveText(`${service.name} · ${service.local_port}`);
+    await expect(page.locator('#activity-period')).toHaveValue('today');
+    const expectedVisits = counts.get(service.local_port);
+    if (expectedVisits === 0) {
+      await expect(page.getByText('No access records yet.', { exact: true })).toBeVisible();
+      await expect(legend).toHaveCount(0);
+    } else {
+      await expect(legend).toHaveText([service.name]);
+    }
+    await expect(visits).toHaveCount(expectedVisits);
+    for (const row of await visits.all()) {
+      await expect(row.locator('td').first()).toHaveText(service.name);
+    }
+  };
+
+  await page.goto(base);
+  const globalHref = await serviceLink(grafana).getAttribute('href');
+  const deepLink = new URL(globalHref, base);
+  expect(deepLink.searchParams.get('service')).toBe(String(grafana.local_port));
+  await serviceLink(grafana).click();
+  await expect(page).toHaveURL(deepLink.href);
+  await expect(page.getByRole('link', { name: 'Activity', exact: true })).toHaveAttribute('aria-current', 'page');
+  await expectSelected(grafana);
+  await page.goBack();
+  await expect(page.getByRole('heading', { name: 'All services', exact: true })).toBeVisible();
+  await page.goForward();
+  await expectSelected(grafana);
+  await page.reload();
+  await expectSelected(grafana);
+  await page.getByRole('button', { name: 'Refresh history', exact: true }).click();
+  await expectSelected(grafana);
+
+  await page.locator('#activity-period').selectOption('30');
+  await page.getByRole('button', { name: 'Reset filters', exact: true }).click();
+  await expect(picker).toHaveText('All services');
+  await expect(page.locator('#activity-period')).toHaveValue('today');
+  await expect(page).toHaveURL(new URL(deepLink.pathname, base).href);
+  await expect(visits).toHaveCount(total);
+  await page.reload();
+  await expect(picker).toHaveText('All services');
+
+  await page.getByRole('link', { name: 'Services', exact: true }).click();
+  await serviceLink(plex).focus();
+  await page.keyboard.press('Enter');
+  await expectSelected(plex);
+  expect(new URL(page.url()).searchParams.get('service')).toBe(String(plex.local_port));
+
+  // A saved service without visits in the selected period is still a valid filter.
+  await page.getByRole('link', { name: 'Services', exact: true }).click();
+  await serviceLink(ssh).click();
+  await expectSelected(ssh);
+  await expect(page.locator('.activity-summary strong')).toHaveText('0');
+
+  await page.goto(`${deepLink.origin}${deepLink.pathname}?service=not-a-port&service=0&service=65536`);
+  await expect(picker).toHaveText('All services');
+  await expect(visits).toHaveCount(total);
+  const removedPort = [1, 2, 3].find((port) => ![plex, grafana, ssh].some((service) => service.local_port === port));
+  await page.goto(`${deepLink.origin}${deepLink.pathname}?service=${removedPort}`);
+  await expect(picker).toHaveText('All services');
+  await expect(visits).toHaveCount(total);
+});
+
 test('filters visits and maintains responsive tab layouts', async ({
   page,
   app,
@@ -134,13 +218,12 @@ test('filters visits and maintains responsive tab layouts', async ({
     );
 
     await page.getByRole('link', { name: 'Activity', exact: true }).click();
-    await page.locator('.recent-visits tbody tr').nth(5).waitFor();
+    const { total: todayCount } = await todayVisitCounts(page, app);
+    await expect(page.locator('#activity-period')).toHaveValue('today');
+    await count(todayCount);
+    await page.locator('#activity-period').selectOption('7');
     await count(6);
     await layout();
-    check(
-      (await page.locator('#activity-period').inputValue()) === '7',
-      'Default period is not 7 days',
-    );
     const ips = await page.locator('.visit-source-ip').allTextContents();
     check(
       ips.includes('192.0.2.10') &&
@@ -154,23 +237,6 @@ test('filters visits and maintains responsive tab layouts', async ({
         .count()) === 0,
       'Redundant back button returned',
     );
-
-    await page.locator('#activity-period').selectOption('today');
-    const todayCount = await page.evaluate((anchor) => {
-      const start = new Date();
-      start.setHours(0, 0, 0, 0);
-      return [
-        anchor - 7200000,
-        anchor - 3600000,
-        anchor - 3600000 + 59999,
-        anchor - 3600000,
-        anchor - 1800000,
-        anchor,
-      ].filter((t) => t >= start.getTime()).length;
-    }, fixture.activity_anchor);
-    await count(todayCount);
-    await page.locator('#activity-period').selectOption('7');
-    await count(6);
 
     const bar = page.locator('.history-bar[tabindex="0"]').first();
     await bar.hover();
@@ -355,7 +421,8 @@ test('filters visits and maintains responsive tab layouts', async ({
     await page
       .getByRole('button', { name: 'Reset filters', exact: true })
       .click();
-    await count(6);
+    await expect(page.locator('#activity-period')).toHaveValue('today');
+    await count(todayCount);
     check(
       (await page.locator('#activity-service').innerText()) === 'All services',
       'Reset did not clear service selections',
@@ -380,8 +447,10 @@ test('filters visits and maintains responsive tab layouts', async ({
     ]) {
       await page.getByRole('link', { name: tab, exact: true }).click();
       if (tab === 'Settings') await page.locator('#machine-form').waitFor();
-      if (tab === 'Activity')
-        await page.locator('.recent-visits tbody tr').nth(5).waitFor();
+      if (tab === 'Activity') {
+        await expect(page.locator('#activity-period')).toHaveValue('today');
+        await count(todayCount);
+      }
       await layout();
     }
 

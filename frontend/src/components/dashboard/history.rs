@@ -1,12 +1,50 @@
-use super::widgets::{ErrorMessage, Icon};
+use super::{
+    state::DashboardRoute,
+    widgets::{ErrorMessage, Icon},
+};
 use crate::{
     api,
     models::{AccessHistory, ServiceVisit},
 };
 use chrono::TimeZone;
 use leptos::prelude::*;
+use leptos_router::{
+    NavigateOptions,
+    hooks::{use_location, use_navigate},
+};
 use std::collections::{BTreeMap, BTreeSet};
 use wasm_bindgen::JsCast;
+
+const DEFAULT_DATE_RANGE: &str = "today";
+const SERVICE_PORT_QUERY: &str = "service";
+
+pub(super) fn service_activity_href(mac: &str, local_port: u16) -> String {
+    let path = DashboardRoute::Machine {
+        mac: mac.into(),
+        tab: "activity".into(),
+    }
+    .path();
+    format!("{path}?{SERVICE_PORT_QUERY}={local_port}")
+}
+
+fn history_selection(
+    history: &Option<AccessHistory>,
+    query_ports: impl IntoIterator<Item = String>,
+) -> BTreeSet<u16> {
+    query_ports
+        .into_iter()
+        .filter_map(|port| port.parse::<u16>().ok())
+        .filter(|port| {
+            *port != 0
+                && history.as_ref().is_none_or(|history| {
+                    history
+                        .services
+                        .iter()
+                        .any(|service| service.local_port == *port)
+                })
+        })
+        .collect()
+}
 
 fn bucket_history(history: &AccessHistory, period: &str) -> Vec<(i64, Vec<usize>)> {
     let hour = 3_600_000i64;
@@ -98,7 +136,8 @@ fn today_window(now: chrono::DateTime<chrono::Local>) -> Result<(i64, i64), Stri
 #[component]
 fn HistoryServiceFilter(
     history: RwSignal<Option<AccessHistory>>,
-    selected: RwSignal<BTreeSet<u16>>,
+    selected: Memo<BTreeSet<u16>>,
+    on_select: Callback<BTreeSet<u16>>,
 ) -> impl IntoView {
     let query = RwSignal::new(String::new());
     let picker = NodeRef::<leptos::html::Details>::new();
@@ -251,14 +290,13 @@ fn HistoryServiceFilter(
                                             }
                                             on:change=move |event| {
                                                 let checked = event_target_checked(&event);
-                                                selected
-                                                    .update(|ports| {
-                                                        if checked {
-                                                            ports.insert(port);
-                                                        } else {
-                                                            ports.remove(&port);
-                                                        }
-                                                    });
+                                                let mut ports = selected.get_untracked();
+                                                if checked {
+                                                    ports.insert(port);
+                                                } else {
+                                                    ports.remove(&port);
+                                                }
+                                                on_select.run(ports);
                                             }
                                         />
                                         <span>{name}<small>{format!("Port {port}")}</small></span>
@@ -277,7 +315,7 @@ fn HistoryServiceFilter(
                         <button
                             type="button"
                             on:click=move |_| {
-                                selected.update(BTreeSet::clear);
+                                on_select.run(BTreeSet::new());
                                 query.set(String::new());
                             }
                         >
@@ -298,6 +336,7 @@ pub fn HistoryPanel(
     mac: String,
     on_back: Callback<()>,
     #[prop(default = true)] show_back: bool,
+    #[prop(default = false)] sync_service_query: bool,
 ) -> impl IntoView {
     let mac = StoredValue::new(mac);
     let history = RwSignal::<Option<AccessHistory>>::new(None);
@@ -305,8 +344,48 @@ pub fn HistoryPanel(
     let loading = RwSignal::new(true);
     let period = RwSignal::new("day");
     let stacked = RwSignal::new(true);
-    let range = RwSignal::new("7");
-    let selected_services = RwSignal::new(BTreeSet::new());
+    let range = RwSignal::new(DEFAULT_DATE_RANGE);
+    let local_selection = RwSignal::new(BTreeSet::new());
+    let location = use_location();
+    let query = location.query;
+    let navigate = use_navigate();
+    let selected_services = Memo::new(move |_| {
+        if sync_service_query {
+            history.with(|history| {
+                history_selection(
+                    history,
+                    query.with(|query| query.get_all(SERVICE_PORT_QUERY).unwrap_or_default()),
+                )
+            })
+        } else {
+            local_selection.get()
+        }
+    });
+    let set_services = Callback::new(move |ports: BTreeSet<u16>| {
+        if !sync_service_query {
+            local_selection.set(ports);
+            return;
+        }
+        let mut params = query.get_untracked();
+        params.remove(SERVICE_PORT_QUERY);
+        for port in ports {
+            params.insert(SERVICE_PORT_QUERY, port.to_string());
+        }
+        let url = format!(
+            "{}{}{}",
+            location.pathname.get_untracked(),
+            params.to_query_string(),
+            location.hash.get_untracked()
+        );
+        navigate(
+            &url,
+            NavigateOptions {
+                replace: true,
+                scroll: false,
+                ..Default::default()
+            },
+        );
+    });
     let now = chrono::Local::now();
     let from = RwSignal::new(
         (now - chrono::Duration::days(7))
@@ -477,7 +556,7 @@ pub fn HistoryPanel(
                     </strong>
                 </div>
                 <div class="activity-filters">
-                    <HistoryServiceFilter history selected=selected_services />
+                    <HistoryServiceFilter history selected=selected_services on_select=set_services />
                     <label for="activity-period">
                         "Date range"
                         <select
@@ -488,11 +567,11 @@ pub fn HistoryPanel(
                                 range
                                     .set(
                                         match event_target_value(&e).as_str() {
-                                            "today" => "today",
+                                            "7" => "7",
                                             "30" => "30",
                                             "0" => "0",
                                             "custom" => "custom",
-                                            _ => "7",
+                                            _ => DEFAULT_DATE_RANGE,
                                         },
                                     )
                             }
@@ -508,8 +587,8 @@ pub fn HistoryPanel(
                         type="button"
                         class="button"
                         on:click=move |_| {
-                            selected_services.update(BTreeSet::clear);
-                            range.set("7");
+                            set_services.run(BTreeSet::new());
+                            range.set(DEFAULT_DATE_RANGE);
                         }
                     >
                         "Reset filters"
