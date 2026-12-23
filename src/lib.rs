@@ -6,6 +6,7 @@ pub mod dashboard_api;
 pub mod forward;
 pub mod hold;
 pub mod keep_awake;
+pub mod keep_awake_proxy;
 pub mod local_client;
 pub mod proxy_server;
 pub mod scanner;
