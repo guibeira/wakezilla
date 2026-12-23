@@ -51,7 +51,7 @@ for the architecture, network flow, and deployment model.
 ## Keep a machine on while it works
 
 The client service can refuse an automatic shutdown while the machine does work.
-Manual shutdown stays possible, after a confirmation.
+Manual shutdown stays possible, after a confirmation while work is active.
 
 **Rules** name the programs that keep the machine on. Edit them in the **Keep
 awake** tab of the dashboard, or on the machine itself from **Keep awake
@@ -98,6 +98,12 @@ Known limits:
 - The end of a job can take up to 15 seconds to be noticed.
 - Program names and reasons cross the network over HTTP without encryption.
 - Another reverse proxy on the machine can expose the local settings page.
+- Any user on the machine can change the rules and holds.
+- Run `wakezilla hold` on the host, not in a container.
+- On Windows, name batch files in full, such as `npm.cmd`.
+- A timed hold does not count down while the machine is suspended.
+- The proxy pages have no login. Anyone who can open them can change the rules
+  and turn a machine off. Keep the proxy on a trusted network.
 
 ## Get started
 
