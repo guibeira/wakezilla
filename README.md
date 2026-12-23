@@ -48,6 +48,57 @@ address. The dashboard request times out after three minutes.
 See [How Wakezilla works](https://wakezilla.dev/docs/getting-started/how-it-works/)
 for the architecture, network flow, and deployment model.
 
+## Keep a machine on while it works
+
+The client service can refuse an automatic shutdown while the machine does work.
+Manual shutdown stays possible, after a confirmation.
+
+**Rules** name the programs that keep the machine on. Edit them in the **Keep
+awake** tab of the dashboard, or on the machine itself from **Keep awake
+settings...** in the tray. They are stored in `keep-awake.toml`, next to
+`config.toml` (on Linux, `/etc/wakezilla/keep-awake.toml`):
+
+```toml
+grace_minutes = 10            # wait after the work ends
+respect_system_locks = true   # systemd inhibitor locks, Linux only
+
+[[process]]
+name = "qbittorrent"
+min_io_kbps = 50              # optional: only while it reads or writes
+
+[[process]]
+name = "python3"
+args_contains = "backup.py"   # optional
+```
+
+A change from a screen applies at once. After you edit the file by hand, restart
+the client service.
+
+**`wakezilla hold`** protects a single job:
+
+```bash
+wakezilla hold -- rsync -a photos/ backup/   # until the command ends
+wakezilla hold --pid 1234                    # until that process ends
+wakezilla hold --for 2h                      # 90m, 2h, 1h30m, up to 30 days
+wakezilla hold --list
+wakezilla hold --release 3
+```
+
+The command does not start if the hold cannot be added. Only the program name is
+sent as the reason, never its arguments; `--reason` replaces it.
+
+**Update the proxy first, then the clients.** An old proxy reads a refusal as an
+error and does not try again until the next access.
+
+Known limits:
+
+- Holds are kept in memory. A restart of the client service removes them.
+- `min_io_kbps` sees disk use only, not network use.
+- A command that moves to the background ends its hold.
+- The end of a job can take up to 15 seconds to be noticed.
+- Program names and reasons cross the network over HTTP without encryption.
+- Another reverse proxy on the machine can expose the local settings page.
+
 ## Get started
 
 Use the documentation for current platform requirements, installers, Docker,
