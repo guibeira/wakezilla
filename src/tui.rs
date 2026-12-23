@@ -1048,7 +1048,7 @@ mod tests {
     async fn a_double_tap_or_a_held_key_does_not_force() {
         let (api, mut app) = FakeApi::start().await;
         press(&mut app, KeyCode::Char('t')).await;
-        for pause in [0, 500, 900, 900] {
+        for pause in [0, 600, 600, 600] {
             wait(&mut app, pause);
             press(&mut app, KeyCode::Char('t')).await;
             assert_eq!(api.turn_offs(), [normal("nas")]);
