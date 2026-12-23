@@ -1,9 +1,10 @@
 use crate::access_log::{now_millis, AccessLog};
 use crate::{config::Config, web::Machine, wol};
 use anyhow::{Context, Result};
+use reqwest::StatusCode;
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::copy_bidirectional;
@@ -12,6 +13,15 @@ use tokio::sync::watch;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
+use wakezilla_common::TurnOffRefusal;
+
+use crate::shutdown_auth::{
+    sign_request, SignedRequestHeaders, NONCE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+};
+
+const REFUSAL_LIMIT: usize = 64 * 1024;
+const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(60);
+const MAX_FAILURES_IN_A_ROW: u32 = 10;
 
 pub(crate) struct ProxyRuntime {
     pub config: Arc<Config>,
@@ -19,14 +29,58 @@ pub(crate) struct ProxyRuntime {
     pub machines: Option<Arc<RwLock<Vec<Machine>>>>,
 }
 
-fn turn_off_url(remote_ip: &str, turn_off_port: u16) -> String {
-    format!("http://{}:{}/machines/turn-off", remote_ip, turn_off_port)
+pub(crate) fn is_this_computer(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_loopback() || ip.is_unspecified()
+}
+
+pub(crate) const LOCAL_CLIENT_TARGET: &str =
+    "This target port belongs to the Wakezilla client on this computer";
+
+/// The local client trusts connections from its own computer. A forward to it would
+/// give that trust to the whole network.
+pub(crate) fn is_local_client(target: SocketAddr, config: &Config) -> bool {
+    target.port() == config.server.client_port && is_this_computer(target.ip())
+}
+
+/// HTTP client for requests to the Wakezilla client on a machine.
+pub(crate) fn machine_http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+}
+
+pub(crate) fn add_signature(
+    request: reqwest::RequestBuilder,
+    signed: SignedRequestHeaders,
+) -> reqwest::RequestBuilder {
+    request
+        .header(TIMESTAMP_HEADER, signed.timestamp)
+        .header(NONCE_HEADER, signed.nonce)
+        .header(SIGNATURE_HEADER, signed.signature)
+}
+
+/// Read the body of an answer. A client must not fill the memory of the proxy.
+pub(crate) async fn read_body(mut answer: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await? {
+        anyhow::ensure!(
+            body.len() + chunk.len() <= limit,
+            "the answer is larger than {limit} bytes"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientVerification {
     Verified,
     KeyMismatch,
+    /// The client is older than the secure health check.
+    Outdated,
     Unreachable,
 }
 
@@ -35,37 +89,26 @@ pub async fn verify_remote_client(
     client_port: u16,
     shutdown_auth_key: &str,
 ) -> ClientVerification {
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
+    let client = match machine_http_client() {
         Ok(client) => client,
         Err(_) => return ClientVerification::Unreachable,
     };
-    let signed =
-        match crate::shutdown_auth::sign_request(shutdown_auth_key, "GET", "/health/secure") {
-            Ok(signed) => signed,
-            Err(_) => return ClientVerification::KeyMismatch,
-        };
+    let signed = match sign_request(shutdown_auth_key, "GET", "/health/secure") {
+        Ok(signed) => signed,
+        Err(_) => return ClientVerification::KeyMismatch,
+    };
     let url = format!("http://{remote_ip}:{client_port}/health/secure");
-    match client
-        .get(url)
-        .header(crate::shutdown_auth::TIMESTAMP_HEADER, signed.timestamp)
-        .header(crate::shutdown_auth::NONCE_HEADER, signed.nonce)
-        .header(crate::shutdown_auth::SIGNATURE_HEADER, signed.signature)
-        .send()
-        .await
-    {
+    match add_signature(client.get(url), signed).send().await {
         Ok(response) if response.status().is_success() => ClientVerification::Verified,
         Ok(response)
             if matches!(
                 response.status(),
-                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
             ) =>
         {
             ClientVerification::KeyMismatch
         }
+        Ok(response) if response.status() == StatusCode::NOT_FOUND => ClientVerification::Outdated,
         Ok(_) | Err(_) => ClientVerification::Unreachable,
     }
 }
@@ -75,8 +118,36 @@ struct MachineConfig {
     window: Duration,
     turn_off_port: u16,
     shutdown_auth_key: Option<String>,
-    triggered: AtomicBool,
     last_request: Instant,
+    /// `None` after a request, until its answer schedules another one.
+    next_attempt: Option<Instant>,
+    /// Failures in a row since the client refused. `None` outside a retry chain.
+    failures: Option<u32>,
+    /// Identifies the requests sent since the last access or edit.
+    generation: u64,
+}
+
+impl MachineConfig {
+    fn restart_window(&mut self) {
+        self.next_attempt = Some(self.last_request + self.window);
+        self.failures = None;
+        self.generation = next_generation();
+    }
+}
+
+/// Unique in the process, because an edit can replace the whole `MachineConfig`.
+fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// An automatic turn-off request that must be sent now.
+struct DueTurnOff {
+    mac: String,
+    ip: Ipv4Addr,
+    port: u16,
+    key: Option<String>,
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -104,44 +175,25 @@ impl TurnOffLimiter {
         }
         let window_minutes = machine.inactivity_period;
         let window_secs = window_minutes.saturating_mul(60);
+        let window = Duration::from_secs(window_secs as u64);
+        let last_request = Instant::now();
         let config = MachineConfig {
             ip: machine.ip,
-            window: Duration::from_secs(window_secs as u64),
+            window,
             turn_off_port,
             shutdown_auth_key: machine.shutdown_auth_key.clone(),
-            triggered: AtomicBool::new(false),
-            last_request: Instant::now(),
+            last_request,
+            next_attempt: Some(last_request + window),
+            failures: None,
+            generation: next_generation(),
         };
         let mut machines = self.machines.lock().unwrap();
         machines.insert(machine.mac.clone(), config);
     }
 
-    #[allow(dead_code)]
+    /// An edit starts a new inactivity window and ends a retry chain.
     pub fn update_machine(&self, machine: &Machine, turn_off_port: u16) {
-        if !machine.can_be_turned_off || machine.inactivity_period == 0 {
-            self.remove_machine(&machine.mac);
-            return;
-        }
-        let window_minutes = machine.inactivity_period;
-        let window_secs = window_minutes.saturating_mul(60);
-        let mut machines = self.machines.lock().unwrap();
-        if let Some(config) = machines.get_mut(&machine.mac) {
-            // Update existing configuration
-            config.ip = machine.ip;
-            config.window = Duration::from_secs(window_secs as u64);
-            config.turn_off_port = turn_off_port;
-            config.shutdown_auth_key = machine.shutdown_auth_key.clone();
-            // Reset triggered flag so it can trigger again if needed
-            config.triggered.store(false, Ordering::SeqCst);
-            debug!(
-                "Updated inactivity monitoring configuration for machine {} (IP: {}): {}min",
-                machine.mac, machine.ip, machine.inactivity_period
-            );
-        } else {
-            // Machine not found, initialize it
-            drop(machines);
-            self.initialize_machine(machine, turn_off_port);
-        }
+        self.initialize_machine(machine, turn_off_port);
     }
 
     pub fn remove_machine(&self, mac: &str) {
@@ -151,10 +203,14 @@ impl TurnOffLimiter {
     }
 
     pub fn update_last_request(&self, mac: &str) {
+        self.record_access(mac, Instant::now());
+    }
+
+    fn record_access(&self, mac: &str, now: Instant) {
         let mut machines = self.machines.lock().unwrap();
         if let Some(config) = machines.get_mut(mac) {
-            config.last_request = Instant::now();
-            config.triggered.store(false, Ordering::SeqCst);
+            config.last_request = now;
+            config.restart_window();
             debug!(
                 "Updated last_request for machine {} (IP: {})",
                 mac, config.ip
@@ -162,70 +218,108 @@ impl TurnOffLimiter {
         }
     }
 
+    /// Sign the next automatic requests with a new key.
+    pub fn set_key(&self, mac: &str, key: Option<String>) {
+        let mut machines = self.machines.lock().unwrap();
+        if let Some(config) = machines.get_mut(mac) {
+            config.shutdown_auth_key = key;
+        }
+    }
+
+    /// Stop asking a machine that the user just turned off or woke. Without this, an old
+    /// retry could turn it off again. A window that still runs is not changed.
+    pub fn cancel_retries(&self, mac: &str) {
+        let mut machines = self.machines.lock().unwrap();
+        // No next attempt means that the answer to a request can still arrive.
+        if let Some(config) = machines
+            .get_mut(mac)
+            .filter(|config| config.failures.is_some() || config.next_attempt.is_none())
+        {
+            config.next_attempt = None;
+            config.failures = None;
+            config.generation = next_generation();
+        }
+    }
+
+    fn take_due(&self, now: Instant) -> Vec<DueTurnOff> {
+        let mut machines = self.machines.lock().unwrap();
+        machines
+            .iter_mut()
+            .filter_map(|(mac, config)| {
+                config.next_attempt.take_if(|at| now >= *at)?;
+                Some(DueTurnOff {
+                    mac: mac.clone(),
+                    ip: config.ip,
+                    port: config.turn_off_port,
+                    key: config.shutdown_auth_key.clone(),
+                    generation: config.generation,
+                })
+            })
+            .collect()
+    }
+
+    /// Decide what follows the answer to an automatic request.
+    fn settle(&self, request: &DueTurnOff, answer: Result<TurnOffOutcome>, now: Instant) {
+        let DueTurnOff { mac, ip, port, .. } = request;
+        let mut machines = self.machines.lock().unwrap();
+        // An access or an edit made this answer obsolete.
+        let Some(config) = machines
+            .get_mut(mac)
+            .filter(|config| config.generation == request.generation)
+        else {
+            return;
+        };
+        let retry = match answer {
+            Ok(TurnOffOutcome::Accepted) => None,
+            Ok(TurnOffOutcome::Refused(refusal)) => {
+                let delay = Duration::from_secs(refusal.retry_after_secs.clamp(1, 3600));
+                info!(
+                    "Machine {mac} stays on ({}). Asking again in {delay:?}",
+                    refusal.reasons.join(", ")
+                );
+                Some((delay, 0))
+            }
+            Err(error) => {
+                error!(
+                    "Failed to send turn-off signal for inactive machine {mac} on {ip}:{port}: {error}"
+                );
+                config
+                    .failures
+                    .map(|failures| failures + 1)
+                    .filter(|failures| *failures < MAX_FAILURES_IN_A_ROW)
+                    .map(|failures| (RETRY_AFTER_FAILURE, failures))
+            }
+        };
+        config.next_attempt = retry.map(|(delay, _)| now + delay);
+        config.failures = retry.map(|(_, failures)| failures);
+    }
+
     pub fn start_inactivity_monitor(&self) -> tokio::task::AbortHandle {
         let limiter = self.clone();
-        let handle = tokio::spawn(async move {
+        tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             loop {
                 interval.tick().await;
-                let now = Instant::now();
-                let machines_to_check: Vec<(Ipv4Addr, u16, String, Option<String>)> = {
-                    let machines = limiter.machines.lock().unwrap();
-                    machines
-                        .iter()
-                        .filter_map(|(mac, config)| {
-                            let time_since_last_request = now.duration_since(config.last_request);
-                            debug!(
-                                "Checking inactivity for machine {} (IP: {}): last request was {:?} ago, window is {:?}",
-                                mac, config.ip, time_since_last_request, config.window
-                            );
-                            if time_since_last_request > config.window {
-                                // Use swap to atomically check and set triggered flag
-                                if !config.triggered.swap(true, Ordering::SeqCst) {
-                                    debug!(
-                                        "Machine {} (IP: {}) has been inactive for {:?}, exceeding window of {:?}",
-                                        mac, config.ip, time_since_last_request, config.window
-                                    );
-                                    Some((
-                                        config.ip,
-                                        config.turn_off_port,
-                                        mac.clone(),
-                                        config.shutdown_auth_key.clone(),
-                                    ))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                };
-
-                for (ip, turn_off_port, mac, shutdown_auth_key) in machines_to_check {
-                    let remote_ip = ip.to_string();
+                for request in limiter.take_due(Instant::now()) {
                     debug!(
                         "Sending turn-off signal for inactive machine {} (IP: {})",
-                        mac, remote_ip
+                        request.mac, request.ip
                     );
+                    let limiter = limiter.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = turn_off_remote_machine(
-                            &remote_ip,
-                            turn_off_port,
-                            shutdown_auth_key.as_deref(),
+                        let answer = request_turn_off(
+                            &request.ip.to_string(),
+                            request.port,
+                            request.key.as_deref(),
+                            false,
                         )
-                        .await
-                        {
-                            error!(
-                                "Failed to send turn-off signal for inactive machine {} on {}:{}: {}",
-                                mac, remote_ip, turn_off_port, e
-                            );
-                        }
+                        .await;
+                        limiter.settle(&request, answer, Instant::now());
                     });
                 }
             }
-        }).abort_handle();
-        handle
+        })
+        .abort_handle()
     }
 
     #[allow(dead_code)] // Retained for library callers; dashboard listeners use live mappings.
@@ -313,6 +407,13 @@ impl TurnOffLimiter {
                         })
                     } else { Some((machine.clone(), remote_addr)) };
                     let Some((machine, remote_addr)) = current else { continue; };
+                    if is_local_client(remote_addr, &config) {
+                        warn!(
+                            "Refused a connection from {} to the Wakezilla client on this computer",
+                            client_addr
+                        );
+                        continue;
+                    }
                     let service_key = crate::access_log::service_key(&machine.mac, local_port);
                     info!(
                         "Accepted connection from {} to forward to {}",
@@ -452,48 +553,78 @@ impl TurnOffLimiter {
     }
 }
 
+/// Answer of a client to a turn-off request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnOffOutcome {
+    Accepted,
+    /// The machine works and stays on.
+    Refused(TurnOffRefusal),
+}
+
+/// Ask a client to turn its machine off. `force` ignores the work of the machine.
+pub async fn request_turn_off(
+    ip: &str,
+    port: u16,
+    key: Option<&str>,
+    force: bool,
+) -> Result<TurnOffOutcome> {
+    let path = if force {
+        "/machines/turn-off/force"
+    } else {
+        "/machines/turn-off"
+    };
+    let url = format!("http://{ip}:{port}{path}");
+    info!("Sending turn-off signal to {}", url);
+    let mut request = machine_http_client()?.post(&url);
+    if let Some(key) = key {
+        let signed = sign_request(key, "POST", path).context("failed to sign turn-off request")?;
+        request = add_signature(request, signed);
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    if status == StatusCode::CONFLICT {
+        let body = read_body(response, REFUSAL_LIMIT).await?;
+        let refusal =
+            serde_json::from_slice(&body).context("the client refused without a valid reason")?;
+        return Ok(TurnOffOutcome::Refused(refusal));
+    }
+    anyhow::ensure!(status.is_success(), "the client answered {status}");
+    info!("Successfully sent turn-off signal to {}:{}", ip, port);
+    Ok(TurnOffOutcome::Accepted)
+}
+
+/// Like `request_turn_off`, for callers that treat a refusal as a failure.
 pub async fn turn_off_remote_machine(
     remote_ip: &str,
     turn_off_port: u16,
     shutdown_auth_key: Option<&str>,
 ) -> Result<()> {
-    let url = turn_off_url(remote_ip, turn_off_port);
-    info!("Sending turn-off signal to {}", url);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(5))
-        .build()?;
-
-    let mut request = client.post(&url);
-    if let Some(key) = shutdown_auth_key {
-        let signed = crate::shutdown_auth::sign_request(key, "POST", "/machines/turn-off")
-            .context("failed to sign turn-off request")?;
-        request = request
-            .header(crate::shutdown_auth::TIMESTAMP_HEADER, signed.timestamp)
-            .header(crate::shutdown_auth::NONCE_HEADER, signed.nonce)
-            .header(crate::shutdown_auth::SIGNATURE_HEADER, signed.signature);
+    match request_turn_off(remote_ip, turn_off_port, shutdown_auth_key, false).await? {
+        TurnOffOutcome::Accepted => Ok(()),
+        TurnOffOutcome::Refused(refusal) => {
+            anyhow::bail!("the machine stays on: {}", refusal.reasons.join(", "))
+        }
     }
-    request.send().await?.error_for_status()?;
-    info!(
-        "Successfully sent turn-off signal to {}:{}",
-        remote_ip, turn_off_port
-    );
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::io::ErrorKind;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
+    use tower::ServiceExt;
+    use wakezilla_common::AwakeState;
+
+    const MONITORED_MAC: &str = "02:00:00:00:00:01";
 
     fn monitored_machine(minutes: u32) -> Machine {
         serde_json::from_value(serde_json::json!({
-            "mac": "02:00:00:00:00:01", "ip": "127.0.0.1", "name": "test",
-            "description": null, "turn_off_port": 3001, "can_be_turned_off": true,
+            "mac": MONITORED_MAC, "ip": "127.0.0.1", "name": "test",
+            "description": null, "turn_off_port": 9, "can_be_turned_off": true,
             "inactivity_period": minutes, "port_forwards": []
         }))
         .expect("valid test machine")
@@ -530,10 +661,364 @@ mod tests {
         assert!(machines.contains_key(&monitored.mac));
     }
 
+    /// Runs the monitor on a simulated clock against scripted client answers.
+    struct Simulation {
+        limiter: TurnOffLimiter,
+        start: Instant,
+        elapsed: u64,
+        answers: VecDeque<Result<TurnOffOutcome>>,
+        asked_at: Vec<u64>,
+    }
+
+    impl Simulation {
+        /// The machine has an inactivity window of one minute.
+        fn new(answers: impl IntoIterator<Item = Result<TurnOffOutcome>>) -> Self {
+            let limiter = TurnOffLimiter::new();
+            limiter.initialize_machine(&monitored_machine(1), 9);
+            Self {
+                limiter,
+                start: Instant::now(),
+                elapsed: 0,
+                answers: answers.into_iter().collect(),
+                asked_at: Vec::new(),
+            }
+        }
+
+        /// The real clock and the simulated clock agree at `seconds`.
+        fn started_ago(
+            seconds: u64,
+            answers: impl IntoIterator<Item = Result<TurnOffOutcome>>,
+        ) -> Self {
+            let mut simulation = Self::new(answers);
+            simulation.start -= Duration::from_secs(seconds);
+            simulation
+                .limiter
+                .record_access(MONITORED_MAC, simulation.start);
+            simulation
+        }
+
+        /// Send a request without a body to the dashboard API of this limiter.
+        async fn post(&self, machine: Machine, action: &str) -> Machine {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = Config::default();
+            config.wol.default_broadcast_ip = "127.0.0.1".into();
+            config.storage.machines_db_path = directory
+                .path()
+                .join("machines.json")
+                .to_string_lossy()
+                .into_owned();
+            let state = crate::web::AppState {
+                machines: Arc::new(RwLock::new(vec![machine])),
+                proxies: Default::default(),
+                service_scans: Default::default(),
+                config: Arc::new(config),
+                turn_off_limiter: Arc::new(self.limiter.clone()),
+                monitor_handle: Default::default(),
+                access_log: Arc::new(RwLock::new(AccessLog::new(10))),
+            };
+            let request =
+                axum::http::Request::post(format!("/api/machines/{MONITORED_MAC}/{action}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+            let response = crate::proxy_server::api_routes(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let machines = state.machines.read().await;
+            machines[0].clone()
+        }
+
+        fn now(&self) -> Instant {
+            self.start + Duration::from_secs(self.elapsed)
+        }
+
+        fn run_until(&mut self, second: u64) {
+            while self.elapsed < second {
+                self.elapsed += 1;
+                for request in self.limiter.take_due(self.now()) {
+                    self.asked_at.push(self.elapsed);
+                    let answer = self.answers.pop_front().expect("one request too many");
+                    self.limiter.settle(&request, answer, self.now());
+                }
+            }
+        }
+
+        fn access(&self) {
+            self.limiter.record_access(MONITORED_MAC, self.now());
+        }
+    }
+
+    fn refused(retry_after_secs: u64) -> Result<TurnOffOutcome> {
+        Ok(TurnOffOutcome::Refused(TurnOffRefusal {
+            state: AwakeState::Busy,
+            reasons: vec!["process rsync".into()],
+            retry_after_secs,
+        }))
+    }
+
+    fn accepted() -> Result<TurnOffOutcome> {
+        Ok(TurnOffOutcome::Accepted)
+    }
+
+    fn unreachable() -> Result<TurnOffOutcome> {
+        Err(anyhow::anyhow!("connection refused"))
+    }
+
     #[test]
-    fn turn_off_url_formats_expected_path() {
-        let url = super::turn_off_url("192.168.1.10", 8080);
-        assert_eq!(url, "http://192.168.1.10:8080/machines/turn-off");
+    fn refusal_is_retried_and_ends_in_shutdown() {
+        let mut simulation = Simulation::new([refused(600), refused(240), accepted()]);
+        simulation.run_until(10_000);
+        assert_eq!(simulation.asked_at, [60, 660, 900]);
+    }
+
+    #[test]
+    fn access_restarts_the_window() {
+        let mut simulation = Simulation::new([refused(600), accepted()]);
+        simulation.run_until(100);
+        simulation.access();
+        simulation.run_until(10_000);
+        assert_eq!(simulation.asked_at, [60, 160]);
+    }
+
+    #[test]
+    fn editing_the_machine_starts_a_new_window() {
+        for first in [refused(600), accepted()] {
+            let mut simulation = Simulation::started_ago(200, [first, accepted()]);
+            simulation.run_until(200);
+            simulation.limiter.update_machine(&monitored_machine(1), 9);
+            simulation.run_until(5_000);
+            let asked_at = simulation.asked_at;
+            assert!(matches!(asked_at[..], [60, 260..=270]), "{asked_at:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_through_a_forward_starts_a_new_window() {
+        let mut simulation = Simulation::started_ago(200, [refused(600), accepted()]);
+        simulation.run_until(200);
+
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = forwarder.local_addr().unwrap();
+        let remote = target.local_addr().unwrap();
+        let limiter = simulation.limiter.clone();
+        let (_stop, stopped) = watch::channel(true);
+        tokio::spawn(async move {
+            let access_log = Arc::new(RwLock::new(AccessLog::new(10)));
+            let config = Arc::new(Config::default());
+            limiter
+                .proxy_listener(
+                    forwarder,
+                    remote,
+                    monitored_machine(1),
+                    stopped,
+                    config,
+                    access_log,
+                )
+                .await
+        });
+        let _connection = tokio::net::TcpStream::connect(address).await.unwrap();
+        target.accept().await.unwrap();
+
+        simulation.run_until(5_000);
+        let asked_at = simulation.asked_at;
+        assert!(matches!(asked_at[..], [60, 260..=270]), "{asked_at:?}");
+    }
+
+    #[tokio::test]
+    async fn waking_the_machine_ends_the_chain() {
+        let mut simulation = Simulation::new([refused(600)]);
+        simulation.run_until(100);
+        simulation.post(monitored_machine(1), "wake").await;
+        simulation.run_until(5_000);
+        assert_eq!(simulation.asked_at, [60]);
+    }
+
+    #[tokio::test]
+    async fn a_manual_shutdown_through_the_api_ends_the_chain() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut machine = monitored_machine(1);
+        machine.turn_off_port = Some(listener.local_addr().unwrap().port());
+        let client = axum::Router::new().fallback(|| async { "ok" });
+        tokio::spawn(async move { axum::serve(listener, client).await });
+
+        let mut simulation = Simulation::new([refused(600)]);
+        simulation.run_until(100);
+        simulation.post(machine, "remote-turn-off").await;
+        simulation.run_until(5_000);
+        assert_eq!(simulation.asked_at, [60]);
+    }
+
+    #[test]
+    fn late_answer_does_not_revive_a_cancelled_chain() {
+        let mut simulation = Simulation::new([accepted()]);
+        simulation.elapsed = 60;
+        let old = simulation.limiter.take_due(simulation.now());
+        simulation.access();
+        simulation
+            .limiter
+            .settle(&old[0], refused(5), simulation.now());
+        simulation.run_until(10_000);
+        assert_eq!(simulation.asked_at, [120]);
+    }
+
+    #[test]
+    fn late_answer_is_ignored_after_the_machine_is_replaced_or_removed() {
+        let mut simulation = Simulation::new([accepted()]);
+        simulation.elapsed = 60;
+        let old = simulation.limiter.take_due(simulation.now());
+        simulation.limiter.remove_machine(MONITORED_MAC);
+        simulation
+            .limiter
+            .settle(&old[0], refused(5), simulation.now());
+        simulation.run_until(1_000);
+        assert!(simulation.asked_at.is_empty());
+
+        simulation
+            .limiter
+            .initialize_machine(&monitored_machine(60), 9);
+        simulation
+            .limiter
+            .settle(&old[0], refused(5), simulation.now());
+        simulation.run_until(3_500);
+        assert!(simulation.asked_at.is_empty());
+    }
+
+    #[test]
+    fn one_network_failure_does_not_end_the_chain() {
+        let mut simulation = Simulation::new([refused(10), unreachable(), refused(10), accepted()]);
+        simulation.run_until(10_000);
+        assert_eq!(simulation.asked_at, [60, 70, 130, 140]);
+    }
+
+    #[test]
+    fn ten_failures_end_the_chain() {
+        let mut answers = vec![refused(10)];
+        answers.extend((0..10).map(|_| unreachable()));
+        let mut simulation = Simulation::new(answers);
+        simulation.run_until(10_000);
+        assert_eq!(simulation.asked_at.len(), 11);
+        assert_eq!(simulation.asked_at.last(), Some(&610));
+    }
+
+    #[test]
+    fn an_answer_resets_the_failure_count() {
+        let mut answers = vec![refused(10)];
+        answers.extend((0..9).map(|_| unreachable()));
+        answers.push(refused(10));
+        answers.extend((0..9).map(|_| unreachable()));
+        answers.push(accepted());
+        let mut simulation = Simulation::new(answers);
+        simulation.run_until(10_000);
+        assert_eq!(simulation.asked_at.len(), 21);
+    }
+
+    #[test]
+    fn first_failure_is_not_retried() {
+        let mut simulation = Simulation::new([unreachable()]);
+        simulation.run_until(10_000);
+        assert_eq!(simulation.asked_at, [60]);
+    }
+
+    #[test]
+    fn retry_after_is_clamped() {
+        let mut simulation = Simulation::new([refused(0), refused(u64::MAX), accepted()]);
+        simulation.run_until(10_000);
+        assert_eq!(simulation.asked_at, [60, 61, 3_661]);
+    }
+
+    #[test]
+    fn a_manual_shutdown_ends_the_chain_but_not_a_running_window() {
+        let mut simulation = Simulation::new([refused(600), accepted()]);
+        simulation.run_until(30);
+        simulation.limiter.cancel_retries(MONITORED_MAC);
+        simulation.run_until(100);
+        assert_eq!(simulation.asked_at, [60]);
+        simulation.limiter.cancel_retries(MONITORED_MAC);
+        simulation.run_until(5_000);
+        assert_eq!(simulation.asked_at, [60]);
+    }
+
+    #[tokio::test]
+    async fn a_rotated_key_signs_the_next_automatic_request() {
+        let mut machine = monitored_machine(1);
+        machine.shutdown_auth_key = Some(crate::shutdown_auth::generate_key());
+        let mut simulation = Simulation::new([]);
+        simulation.limiter.initialize_machine(&machine, 9);
+        let rotated = simulation
+            .post(machine.clone(), "shutdown-setup/rotate")
+            .await;
+        assert_ne!(rotated.shutdown_auth_key, machine.shutdown_auth_key);
+
+        simulation.elapsed = 61;
+        let due = simulation.limiter.take_due(simulation.now());
+        assert_eq!(due[0].key, rotated.shutdown_auth_key);
+    }
+
+    #[test]
+    fn a_manual_shutdown_cancels_the_first_request_in_flight() {
+        let mut simulation = Simulation::new([]);
+        simulation.elapsed = 60;
+        let old = simulation.limiter.take_due(simulation.now());
+        simulation.limiter.cancel_retries(MONITORED_MAC);
+        simulation
+            .limiter
+            .settle(&old[0], refused(5), simulation.now());
+        simulation.run_until(5_000);
+    }
+
+    #[tokio::test]
+    async fn the_monitor_asks_a_real_client_again_after_a_refusal() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let client = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 1024];
+                let n = socket.read(&mut buf).await.unwrap();
+                let mut seen = seen.lock().await;
+                seen.push(
+                    String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                );
+                let (status, body) = if seen.len() == 1 {
+                    (
+                        "409 Conflict",
+                        r#"{"state":"grace","reasons":[],"retry_after_secs":1}"#,
+                    )
+                } else {
+                    ("200 OK", "ok")
+                };
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+
+        let limiter = TurnOffLimiter::new();
+        limiter.initialize_machine(&monitored_machine(1), port);
+        limiter.record_access(MONITORED_MAC, Instant::now() - Duration::from_secs(61));
+        let monitor = limiter.start_inactivity_monitor();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        monitor.abort();
+        client.abort();
+
+        assert_eq!(
+            *requests.lock().await,
+            ["POST /machines/turn-off HTTP/1.1"; 2]
+        );
     }
 
     #[tokio::test]
