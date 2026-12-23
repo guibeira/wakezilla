@@ -16,7 +16,8 @@ pub use desktop::{control_client, ServiceControl};
 /// Keep-awake state and actions for the tray and the client window.
 #[cfg(any(test, feature = "desktop-tray"))]
 pub mod keep_awake {
-    use crate::{config, local_client::LocalClient};
+    use crate::config;
+    use crate::local_client::{LocalClient, NotFound};
     use anyhow::Result;
     use wakezilla_common::{AwakeState, HoldSource, KeepAwakeView, NewHold};
 
@@ -107,16 +108,22 @@ pub mod keep_awake {
     /// Ends the "Keep on for" holds only, never a `wakezilla hold`.
     pub async fn stop_keep_on(client: &LocalClient) -> Result<()> {
         let holds = client.view().await?.holds;
+        let mut failure = Ok(());
         for hold in holds.iter().filter(|h| h.source == HoldSource::KeepOn) {
-            client.release(hold.id).await?;
+            match client.release(hold.id).await {
+                // It ended or was removed after the list was read.
+                Err(error) if !error.is::<NotFound>() => failure = failure.and(Err(error)),
+                _ => {}
+            }
         }
-        Ok(())
+        failure
     }
 
     #[cfg(test)]
     mod tests {
         use super::{keep_on, menu, stop_keep_on, KeepAwakeMenu};
         use crate::local_client::{fake, LocalClient};
+        use axum::http::StatusCode;
         use wakezilla_common::{
             AwakeState, Hold, HoldSource, KeepAwakeRules, KeepAwakeView, ProcessRule, RuleStatus,
         };
@@ -226,6 +233,35 @@ pub mod keep_awake {
             let added = fake.added.lock().unwrap();
             assert_eq!(added[0].source, HoldSource::KeepOn);
             assert_eq!((added[0].ttl_secs, added[0].pid), (Some(7200), None));
+        }
+
+        #[tokio::test]
+        async fn stop_tries_every_hold_and_accepts_those_already_gone() {
+            let fake = fake::Fake::default();
+            fake.holds
+                .lock()
+                .unwrap()
+                .extend([1, 2, 3].map(|id| hold(id, HoldSource::KeepOn, "Keep on")));
+            let client = LocalClient::new(fake::start(fake.clone()).await);
+            let left = || -> Vec<u64> { fake.holds.lock().unwrap().iter().map(|h| h.id).collect() };
+
+            fake.refused
+                .lock()
+                .unwrap()
+                .insert(1, StatusCode::NOT_FOUND);
+            stop_keep_on(&client).await.unwrap();
+            assert_eq!(left(), [1]);
+
+            fake.holds
+                .lock()
+                .unwrap()
+                .push(hold(4, HoldSource::KeepOn, "Keep on"));
+            fake.refused
+                .lock()
+                .unwrap()
+                .insert(1, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(stop_keep_on(&client).await.is_err());
+            assert_eq!(left(), [1]);
         }
 
         #[tokio::test]

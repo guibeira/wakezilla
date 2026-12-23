@@ -10,6 +10,18 @@ pub fn settings_url(port: u16) -> String {
     format!("http://localhost:{port}/local")
 }
 
+/// The service knows the route but not the thing asked for.
+#[derive(Debug)]
+pub struct NotFound(String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
 pub struct LocalClient {
     port: u16,
 }
@@ -76,6 +88,7 @@ impl LocalClient {
             ));
         }
         Err(match serde_json::from_str::<KeepAwakeError>(&body) {
+            Ok(error) if status == StatusCode::NOT_FOUND => NotFound(error.message).into(),
             Ok(error) => anyhow!(error.message),
             Err(_) => anyhow!("The Wakezilla client service answered {status}"),
         })
@@ -98,6 +111,8 @@ pub(crate) mod fake {
     pub(crate) struct Fake {
         pub holds: Arc<Mutex<Vec<Hold>>>,
         pub added: Arc<Mutex<Vec<NewHold>>>,
+        /// Releases that fail with this status.
+        pub refused: Arc<Mutex<std::collections::HashMap<u64, StatusCode>>>,
     }
 
     pub(crate) async fn serve(router: Router) -> u16 {
@@ -131,6 +146,9 @@ pub(crate) mod fake {
             .route(
                 "/holds/:id",
                 delete(|State(fake): State<Fake>, Path(id): Path<u64>| async move {
+                    if let Some(status) = fake.refused.lock().unwrap().get(&id) {
+                        return (*status, r#"{"message":"No such hold"}"#.to_string());
+                    }
                     let mut holds = fake.holds.lock().unwrap();
                     let before = holds.len();
                     holds.retain(|hold| hold.id != id);
