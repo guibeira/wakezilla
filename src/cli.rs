@@ -1,3 +1,4 @@
+use crate::hold::HoldArgs;
 use crate::setup::{ServiceArgs, SetupArgs};
 use crate::{config, wol};
 use anyhow::{Context, Result};
@@ -128,6 +129,8 @@ pub enum Commands {
     Tui(TuiArgs),
     /// Start the desktop system tray menu
     Tray(TrayArgs),
+    /// Keep this machine on while work runs
+    Hold(HoldArgs),
     /// Configure this host to auto-start a Wakezilla server as a system service
     Setup(SetupArgs),
     /// Remove Wakezilla services installed by setup
@@ -152,6 +155,7 @@ pub fn should_check_for_updates(cli: &Cli) -> bool {
             | Commands::Uninstall
             | Commands::Update(_)
             | Commands::Tray(_)
+            | Commands::Hold(_)
             | Commands::WindowsService(_)
     )
 }
@@ -255,6 +259,13 @@ mod cli_tests {
             Commands::Tray(_) => {}
             other => panic!("expected Tray command, got {other:?}"),
         }
+        assert!(!should_check_for_updates(&cli));
+    }
+
+    #[test]
+    fn hold_does_not_check_for_updates() {
+        let cli = Cli::try_parse_from(["wakezilla", "hold", "--list"]).expect("hold parses");
+
         assert!(!should_check_for_updates(&cli));
     }
 
