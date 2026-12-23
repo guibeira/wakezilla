@@ -96,6 +96,7 @@ tempfile = "3"
 base64 = "0.22.1"
 png = "0.18"
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets"], optional = true }
@@ -137,6 +138,7 @@ socket2 = { version = "0.6", features = ["all"] }
 [dev-dependencies]
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 http-body-util = "0.1"
+tokio = { version = "1.38.0", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [build-dependencies]
