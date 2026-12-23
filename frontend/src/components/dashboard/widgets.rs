@@ -183,6 +183,13 @@ pub fn Modal(
     children: ChildrenFn,
 ) -> impl IntoView {
     let dialog = NodeRef::<leptos::html::Dialog>::new();
+    let pressed_outside = StoredValue::new(false);
+    // The target is the window itself only outside its content.
+    let is_outside = |event: &web_sys::MouseEvent| {
+        event
+            .target()
+            .is_some_and(|target| target.has_type::<web_sys::HtmlDialogElement>())
+    };
     Effect::new(move |_| {
         let open = open.get();
         if let Some(element) = dialog.get() {
@@ -209,8 +216,10 @@ pub fn Modal(
                     on_close.run(());
                 }
             }
-            on:click=move |e| {
-                if e.target().is_some_and(|t| t.dyn_ref::<web_sys::HtmlDialogElement>().is_some()) {
+            on:mousedown=move |event| pressed_outside.set_value(is_outside(&event))
+            // A text selection that ends outside also makes a click there.
+            on:click=move |event| {
+                if pressed_outside.get_value() && is_outside(&event) {
                     on_close.run(());
                 }
             }
@@ -276,11 +285,16 @@ pub fn Menu(
 }
 /// The brand, the page's own buttons and the theme switch.
 #[component]
-pub fn Topbar(#[prop(optional)] children: Option<Children>) -> impl IntoView {
+pub fn Topbar(
+    /// Where the brand goes. The machine's own page has no dashboard.
+    #[prop(default = "/")]
+    home: &'static str,
+    #[prop(optional)] children: Option<Children>,
+) -> impl IntoView {
     let light = RwSignal::new(browser::initial_theme());
     view! {
         <header class="topbar">
-            <a class="brand" href="/" aria-label="Wakezilla home">
+            <a class="brand" href=home aria-label="Wakezilla home">
                 <img src="/images/wakezilla.png" alt="" width="47" height="40" />
                 <span>"wakezilla"<span class="brand-period">"."</span></span>
             </a>

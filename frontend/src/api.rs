@@ -372,15 +372,17 @@ fn keep_awake_error(status: u16, body: &Value) -> KeepAwakeError {
     }
 }
 
+/// `allowed` is an error status that the caller accepts as an answer.
 async fn send_keep_awake(
     request: Result<Request, gloo_net::Error>,
+    allowed: Option<u16>,
 ) -> Result<Response, KeepAwakeError> {
     let failed = |_| KeepAwakeError {
         message: "Wakezilla did not answer. Check that it is running.".into(),
         code: None,
     };
     let response = request.map_err(failed)?.send().await.map_err(failed)?;
-    if response.ok() {
+    if response.ok() || allowed == Some(response.status()) {
         return Ok(response);
     }
     let body = response.json().await.unwrap_or(Value::Null);
@@ -390,7 +392,7 @@ async fn send_keep_awake(
 async fn fetch_keep_awake<T: DeserializeOwned>(
     request: Result<Request, gloo_net::Error>,
 ) -> Result<T, KeepAwakeError> {
-    let response = send_keep_awake(request).await?;
+    let response = send_keep_awake(request, None).await?;
     response.json().await.map_err(|_| KeepAwakeError {
         message: "The server returned unexpected data.".into(),
         code: None,
@@ -413,15 +415,15 @@ pub async fn get_programs(source: &KeepAwakeSource) -> Result<Vec<RunningProgram
 }
 
 pub async fn create_hold(source: &KeepAwakeSource, hold: &NewHold) -> Result<(), KeepAwakeError> {
-    send_keep_awake(Request::post(&source.url("/holds")).json(hold))
+    send_keep_awake(Request::post(&source.url("/holds")).json(hold), None)
         .await
         .map(|_| ())
 }
 
 pub async fn release_hold(source: &KeepAwakeSource, id: u64) -> Result<(), KeepAwakeError> {
-    send_keep_awake(Request::delete(&source.url(&format!("/holds/{id}"))).build())
-        .await
-        .map(|_| ())
+    // 404: the hold already ended.
+    let request = Request::delete(&source.url(&format!("/holds/{id}"))).build();
+    send_keep_awake(request, Some(404)).await.map(|_| ())
 }
 pub async fn wake_machine(mac: &str) -> Result<String, String> {
     machine_action(mac, "/wake").await

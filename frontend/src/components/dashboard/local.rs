@@ -20,7 +20,7 @@ pub fn LocalPage() -> impl IntoView {
     view! {
         <div class="landscape" aria-hidden="true"></div>
         <div class="app-shell dashboard-v2">
-            <Topbar />
+            <Topbar home="/local" />
             <main class="local-page">
                 <header class="machine-page-header">
                     <span class="machine-glyph large online">

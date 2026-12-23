@@ -199,9 +199,11 @@ def serve_client(client, assets=None):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             path = urlsplit(self.path).path
             if path == "/__test":
-                if self.command == "POST":
-                    client.change(json.loads(body))
-                return self.reply(200, {"calls": client.calls, "view": client.view()})
+                with client.lock:
+                    if self.command == "POST":
+                        client.change(json.loads(body))
+                    state = {"calls": list(client.calls), "view": client.view()}
+                return self.reply(200, state)
             with client.lock:
                 client.calls.append({"method": self.command, "path": path, "local": assets is not None,
                                      "body": body.decode(errors="replace")})
@@ -211,27 +213,27 @@ def serve_client(client, assets=None):
                 if client.mode == "off":
                     self.close_connection = True
                     return None
-                return self.route(path, body)
+                answer = self.route(path, body)
+            # A browser can stop reading one file until it has another one, so send without the lock.
+            return self.reply(*answer) if answer else self.page(path)
 
         def route(self, path, body):
+            """Return (status, body), or None for a file of the page."""
             if path == "/health":
-                return self.reply(200, None)
+                return 200, None
             if path == "/health/secure":
-                return self.reply(200 if self.signed("v1", path, b"") else 401, None)
+                return 200 if self.signed("v1", path, b"") else 401, None
             if path in ("/machines/turn-off", "/machines/turn-off/force") and self.command == "POST":
                 if self.headers.get("Origin"):
-                    return self.reply(403, None)
+                    return 403, None
                 if path.endswith("/force") and client.mode == "outdated":
-                    return self.reply(404, None)
+                    return 404, None
                 if client.keys() and not self.signed("v1", path, b""):
-                    return self.reply(401, None)
-                return self.reply(*client.turn_off(path.endswith("/force")))
+                    return 401, None
+                return client.turn_off(path.endswith("/force"))
             if CONFIG_ROUTE.fullmatch(path) and client.mode != "outdated":
-                refusal = self.refusal(path, body)
-                return self.reply(*(refusal or client.configure(self.command, path, body)))
-            if assets and self.command == "GET":
-                return self.page(path)
-            return self.reply(404, None)
+                return self.refusal(path, body) or client.configure(self.command, path, body)
+            return None if assets and self.command == "GET" else (404, None)
 
         def refusal(self, path, body):
             if assets:

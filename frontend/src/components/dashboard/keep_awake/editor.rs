@@ -8,6 +8,8 @@ use wakezilla_common::{KeepAwakeErrorCode, ProcessRule, RunningProgram};
 
 const SHOWN_PROGRAMS: usize = 5;
 const DEFAULT_LIMIT: &str = "50";
+/// More than any disk can do, and small enough for the rules file.
+const MAX_LIMIT: u64 = 1_000_000_000;
 
 fn matching(programs: &[RunningProgram], query: &str) -> Vec<String> {
     let query = query.trim().to_lowercase();
@@ -27,6 +29,13 @@ fn caption(shown: usize, total: usize) -> String {
         }
         _ => format!("Showing all {total} programs."),
     }
+}
+
+/// True for a part of a program name and for different letter case. The rule needs the full name.
+fn looks_incomplete(programs: &[RunningProgram], name: &str) -> bool {
+    !name.is_empty()
+        && !programs.iter().any(|program| program.name == name)
+        && !matching(programs, name).is_empty()
 }
 
 /// New numbers in the order on the screen, so a row does not move under the pointer.
@@ -50,6 +59,11 @@ pub fn ProcessEditor(
     on_saved: Callback<()>,
 ) -> impl IntoView {
     let adding = original.is_none();
+    let (title, submit) = if adding {
+        ("Add process", "Add process")
+    } else {
+        ("Edit process", "Save process")
+    };
     let initial = original.clone().unwrap_or_default();
     let original = StoredValue::new(original);
     // Rules that change on another screen after this point make the save fail.
@@ -65,15 +79,23 @@ pub fn ProcessEditor(
     let args = RwSignal::new(initial.args_contains.unwrap_or_default());
     let programs = RwSignal::new(None::<Vec<RunningProgram>>);
     let list_error = RwSignal::new(None::<String>);
+    let list = NodeRef::<leptos::html::Div>::new();
+    let name_input = NodeRef::<leptos::html::Input>::new();
+    let name_warning = RwSignal::new(None::<String>);
     let saving = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     leptos::task::spawn_local_scoped_with_cancellation(async move {
         loop {
             match api::get_programs(&state.source.get_value()).await {
                 Ok(fresh) => {
+                    let in_use = list.get_untracked().is_some_and(|list| {
+                        list.matches(":hover, :focus-within").unwrap_or_default()
+                    });
                     programs.update(|programs| {
-                        let shown = programs.take().unwrap_or_default();
-                        *programs = Some(keep_order(&shown, fresh));
+                        *programs = Some(match programs.take() {
+                            Some(shown) if in_use => keep_order(&shown, fresh),
+                            _ => fresh,
+                        });
                     });
                     list_error.set(None);
                 }
@@ -114,22 +136,43 @@ pub fn ProcessEditor(
         }
         let min_io_kbps = if by_disk.get_untracked() {
             let limit = limit.get_untracked().trim().parse().ok();
-            if !limit.is_some_and(|limit: u64| limit > 0) {
-                error.set(Some("Enter a disk limit of 1 KB/s or more.".into()));
+            if !limit.is_some_and(|limit| (1..=MAX_LIMIT).contains(&limit)) {
+                error.set(Some(format!(
+                    "Enter the disk limit as a whole number from 1 to {MAX_LIMIT}, without dots."
+                )));
                 return;
             }
             limit
         } else {
             None
         };
+        let typed = name.get_untracked().trim().to_owned();
+        let kept = original.with_value(|rule| rule.as_ref().is_some_and(|rule| rule.name == typed));
+        let incomplete = programs.with_untracked(|programs| {
+            looks_incomplete(programs.as_deref().unwrap_or_default(), &typed)
+        });
+        // Each change of the name clears the warning, so this is the second try with the same name.
+        let confirmed = name_warning.with_untracked(Option::is_some);
+        if incomplete && !kept && !confirmed {
+            error.set(None);
+            name_warning.set(Some(format!(
+                "This name is not in the list. Choose a program from the list, or press \"{submit}\" again to use this name."
+            )));
+            if let Some(input) = name_input.get_untracked() {
+                let _ = input.focus();
+            }
+            return;
+        }
         let rule = ProcessRule {
-            name: name.get_untracked().trim().to_owned(),
+            name: typed,
             args_contains: Some(args.get_untracked()).filter(|args| !args.trim().is_empty()),
             min_io_kbps,
         };
         let mut update = base.get_value();
         let process = &mut update.rules.process;
         match original.get_value() {
+            // The machine can have it already, from another screen or a save with a lost answer.
+            None if process.contains(&rule) => {}
             None => process.push(rule),
             Some(original) => match process.iter_mut().find(|rule| **rule == original) {
                 Some(saved) => *saved = rule,
@@ -164,7 +207,7 @@ pub fn ProcessEditor(
     };
     view! {
         <DialogHeader
-            title=Signal::stored(if adding { "Add process" } else { "Edit process" }.to_owned())
+            title=Signal::stored(title.to_owned())
             subtitle=Signal::derive(move || {
                 format!("{} stays on while this program is working.", machine.get())
             })
@@ -178,6 +221,7 @@ pub fn ProcessEditor(
                     <div class="search-field">
                         <Icon name="search" />
                         <input
+                            node_ref=name_input
                             id="process-name"
                             required
                             autocomplete="off"
@@ -189,10 +233,12 @@ pub fn ProcessEditor(
                                 let value = event_target_value(&event);
                                 name.set(value.clone());
                                 query.set(value);
+                                name_warning.set(None);
                             }
                         />
                     </div>
                     <small id="process-name-help">"Choose one below, or type a name."</small>
+                    <ErrorMessage message=name_warning.into() />
                 </div>
                 <div class="program-list">
                     <div class="program-list-heading">
@@ -201,7 +247,12 @@ pub fn ProcessEditor(
                         </span>
                         <span>"Most disk use first"</span>
                     </div>
-                    <div class="program-options" role="group" aria-labelledby="program-list-label">
+                    <div
+                        class="program-options"
+                        role="group"
+                        aria-labelledby="program-list-label"
+                        node_ref=list
+                    >
                         <For
                             each=move || visible.get()
                             key=String::clone
@@ -222,7 +273,10 @@ pub fn ProcessEditor(
                                         class="program-option"
                                         title=program.get_value()
                                         aria-pressed=move || chosen().to_string()
-                                        on:click=move |_| name.set(program.get_value())
+                                        on:click=move |_| {
+                                            name.set(program.get_value());
+                                            name_warning.set(None);
+                                        }
                                     >
                                         <code>{program.get_value()}</code>
                                         <span>{disk}</span>
@@ -267,10 +321,12 @@ pub fn ProcessEditor(
                                 <input
                                     type="number"
                                     min="1"
+                                    max=MAX_LIMIT
                                     step="1"
                                     required
                                     aria-label="Disk limit in KB/s"
-                                    prop:value=limit
+                                    // Only the start value, because a write changes the text that the user types.
+                                    prop:value=limit.get_untracked()
                                     on:input=move |event| limit.set(event_target_value(&event))
                                 />
                                 <span>{chosen_use}</span>
@@ -312,15 +368,7 @@ pub fn ProcessEditor(
                 </button>
                 <button type="submit" class="button button-primary" disabled=move || saving.get()>
                     <Icon name="check" />
-                    {move || {
-                        if saving.get() {
-                            "Saving..."
-                        } else if adding {
-                            "Add process"
-                        } else {
-                            "Save process"
-                        }
-                    }}
+                    {move || { if saving.get() { "Saving..." } else { submit } }}
                 </button>
             </div>
         </form>
@@ -357,6 +405,17 @@ mod tests {
         let many: Vec<_> = many.iter().map(|(name, io)| (name.as_str(), *io)).collect();
         assert_eq!(matching(&programs(&many), " worker-7 "), ["Worker-7"]);
         assert_eq!(matching(&programs(&many), "").len(), SHOWN_PROGRAMS);
+    }
+
+    #[test]
+    fn only_a_part_of_a_name_or_other_letter_case_needs_a_second_try() {
+        let running = programs(&[("qbittorrent", 0), ("QBittorrent-nox", 0)]);
+        assert!(looks_incomplete(&running, "qbit"));
+        assert!(looks_incomplete(&running, "Qbittorrent"));
+        assert!(!looks_incomplete(&running, "qbittorrent"));
+        assert!(!looks_incomplete(&running, "rsync"));
+        assert!(!looks_incomplete(&running, ""));
+        assert!(!looks_incomplete(&[], "qbit"));
     }
 
     #[test]

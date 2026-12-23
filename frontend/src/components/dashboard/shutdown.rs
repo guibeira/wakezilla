@@ -14,22 +14,23 @@ pub fn ShutdownDialog(state: DashboardState, machine: Machine) -> impl IntoView 
     let machine = StoredValue::new(machine);
     // The work that a shutdown stops, after the machine refused.
     let refusal = RwSignal::new(None::<Vec<String>>);
-    let waiting = RwSignal::new(false);
+    let sending = RwSignal::new(false);
+    let paused = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let busy = move || refusal.with(Option::is_some);
     let close = Callback::new(move |()| state.dialog.set(None));
     let send = move |_| {
-        if waiting.get_untracked() {
+        if sending.get_untracked() || paused.get_untracked() {
             return;
         }
-        waiting.set(true);
+        sending.set(true);
         error.set(None);
         let force = refusal.with_untracked(Option::is_some);
         state.spawn(async move {
             let machine = machine.get_value();
             let name = machine.name.clone();
             let result = state.shut_down(machine, force).await;
-            if waiting.try_get_untracked().is_none() {
+            if sending.try_get_untracked().is_none() {
                 match result {
                     Ok(()) => {}
                     Err(TurnOffError::Busy(_)) => state.notify(
@@ -40,16 +41,18 @@ pub fn ShutdownDialog(state: DashboardState, machine: Machine) -> impl IntoView 
                 }
                 return;
             }
+            sending.set(false);
             match result {
-                Ok(()) => return state.dialog.set(None),
+                Ok(()) => state.dialog.set(None),
                 Err(TurnOffError::Busy(answer)) => {
+                    paused.set(true);
                     refusal.set(Some(answer.reasons));
                     browser::focus_dialog();
                     gloo_timers::future::TimeoutFuture::new(CONFIRM_DELAY_MS).await;
+                    paused.try_set(false);
                 }
                 Err(TurnOffError::Failed(message)) => error.set(Some(message)),
             }
-            waiting.try_set(false);
         });
     };
     view! {
@@ -104,15 +107,21 @@ pub fn ShutdownDialog(state: DashboardState, machine: Machine) -> impl IntoView 
         <ErrorMessage message=error.into() />
         <div class="modal-actions">
             <button class="button" on:click=move |_| close.run(())>
-                {move || if busy() { "Keep it on" } else { "Cancel" }}
+                {move || {
+                    if sending.get() { "Close" } else if busy() { "Keep it on" } else { "Cancel" }
+                }}
             </button>
-            <button class="button button-danger" disabled=move || waiting.get() on:click=send>
+            <button
+                class="button button-danger"
+                disabled=move || sending.get() || paused.get()
+                on:click=send
+            >
                 <Icon name="power" />
                 {move || {
-                    if busy() {
-                        "Shut down anyway"
-                    } else if waiting.get() {
+                    if sending.get() {
                         "Please wait..."
+                    } else if busy() {
+                        "Shut down anyway"
                     } else {
                         "Shut down"
                     }
