@@ -19,7 +19,7 @@ test('scans, imports and forwards real HTTP, HTTPS and TCP services', async ({ p
   const name = `Test NAS ${width}`;
   const metadata = {
     name, mac, ip: '127.0.0.1', machine_type: 'nas', description: 'Disposable browser integration fixture',
-    turn_off_port: null, can_be_turned_off: false, inactivity_period: 0,
+    turn_off_port: fixture.empty_port, can_be_turned_off: false, inactivity_period: 0,
     port_forwards: [{name:'Plex', local_port:fixture.local_ports[35+index], target_port:fixture.ports.plex, protocol:'http'}],
   };
   const localPorts = fixture.local_ports.slice(5 + index*5, 10 + index*5);

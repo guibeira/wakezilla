@@ -34,7 +34,7 @@ test('edits descriptions and uses downloaded favicons and SSH icons', async ({ p
     check(await page.locator('dialog[open]').evaluateAll(items=>items.every(d=>d.scrollWidth<=d.clientWidth+1)),'Editor overflows');
   };
   try {
-    const created = await page.request.post(`${base}/api/machines`,{data:{name,mac,ip:'127.0.0.1',machine_type:'server',description:null,turn_off_port:null,can_be_turned_off:false,inactivity_period:0,port_forwards:[]}});
+    const created = await page.request.post(`${base}/api/machines`,{data:{name,mac,ip:'127.0.0.1',machine_type:'server',description:null,turn_off_port:fixture.empty_port,can_be_turned_off:false,inactivity_period:0,port_forwards:[]}});
     check(created.status()===201,'Could not create metadata fixture');
     await page.setViewportSize({width,height:width===1440?1000:844});
     await page.goto(base);

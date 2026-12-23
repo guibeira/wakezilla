@@ -44,6 +44,7 @@ async function mockDashboard(page, overrides = {}) {
       if (action === '/is-on') return send({ is_on: true });
       if (action === '/shutdown-setup' || action === '/shutdown-setup/verify') return send({ status: state.setup });
       if (action === '/service-scans' && method === 'GET') return send(null);
+      if (action === '/keep-awake') return send({ message: 'Set up the client first.', code: 'key_missing' }, 403);
       if (action === '/access-history') return send({ services: [] });
       if (action === '/services' && method === 'POST') { current.port_forwards.push(body); return send(current, 201); }
       if (!action && method === 'GET') return send(current);
@@ -401,6 +402,8 @@ test('uses the focused section and requires a configured client before shutdown'
   const settings = page.getByRole('link', { name: 'Settings', exact: true });
   const services = page.getByRole('link', { name: 'Services', exact: true });
   await activity.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('link', { name: 'Keep awake', exact: true })).toBeFocused();
   await page.keyboard.press('ArrowRight');
   await expect(settings).toHaveAttribute('aria-current', 'page');
   await expect(settings).toBeFocused();

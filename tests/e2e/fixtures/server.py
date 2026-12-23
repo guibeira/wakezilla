@@ -3,9 +3,7 @@
 
 import argparse
 import base64
-import hashlib
 import html
-import hmac
 import http.server
 import json
 import os
@@ -20,6 +18,10 @@ import time
 import urllib.error
 import urllib.request
 
+import keep_awake
+
+# Turn this off when the real proxy has the keep-awake routes.
+FAKE_KEEP_AWAKE_PROXY = os.environ.get("WAKEZILLA_E2E_FAKE_KEEP_AWAKE_PROXY", "1") == "1"
 LONG_DESCRIPTION = ("Metrics & logs for your home. " + "Track service health, network traffic, and resource use across all your machines. " * 8).strip()
 
 
@@ -89,6 +91,7 @@ def main():
     parser.add_argument("--output", default="target/service-discovery-e2e")
     parser.add_argument("--empty", action="store_true", help="Start with no machines for onboarding tests")
     parser.add_argument("--activity", action="store_true", help="Seed services and access times for activity filter checks")
+    parser.add_argument("--keep-awake", action="store_true", help="Seed machines whose client has the keep-awake routes")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
     output = (root / args.output).resolve()
@@ -122,7 +125,7 @@ def main():
     backend_port, frontend_port, empty_port, *local_ports = free_ports(54)
     machines = [
         {"name": name, "mac": f"02:00:00:00:10:0{index+1}", "ip": "127.0.0.1", "machine_type": "nas",
-         "description": "Disposable integration fixture", "turn_off_port": None, "can_be_turned_off": False,
+         "description": "Disposable integration fixture", "turn_off_port": empty_port, "can_be_turned_off": False,
          "inactivity_period": 0, "port_forwards": [{"name": "Plex", "local_port": local_ports[index], "target_port": ports["plex"]}]}
         for index, name in enumerate(["NAS desktop", "NAS mobile", "NAS compact"])
     ]
@@ -149,43 +152,27 @@ def main():
     progress_path = machines_path.with_suffix(".onboarding.json")
     progress_path.unlink(missing_ok=True)
 
-    class Client(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-        def do_GET(self):
-            if self.path == "/health":
-                self.send_response(200)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            # This client accepts only real signed requests using the disposable
-            # machine's saved key. No shutdown endpoint is implemented.
-            valid = False
-            try:
-                for machine in json.loads(machines_path.read_text()):
-                    if machine.get("turn_off_port") != client_server.server_port:
-                        continue
-                    key = machine.get("shutdown_auth_key", "")
-                    timestamp = self.headers.get("x-wakezilla-timestamp", "")
-                    nonce = self.headers.get("x-wakezilla-nonce", "")
-                    message = f"wakezilla-v1\nGET\n/health/secure\n{timestamp}\n{nonce}".encode()
-                    decoded = base64.urlsafe_b64decode(key + "=" * (-len(key) % 4))
-                    expected = base64.urlsafe_b64encode(hmac.new(decoded, message, hashlib.sha256).digest()).rstrip(b"=").decode()
-                    valid = self.path == "/health/secure" and abs(time.time() - int(timestamp)) < 120 and hmac.compare_digest(expected, self.headers.get("x-wakezilla-signature", ""))
-                    if valid:
-                        break
-            except (ValueError, KeyError, OSError):
-                pass
-            self.send_response(200 if valid else 401)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+    def client_keys():
+        machines = json.loads(machines_path.read_text())
+        return [m["shutdown_auth_key"] for m in machines if m.get("turn_off_port") == client_server.server_port and m.get("shutdown_auth_key")]
 
-        def log_message(self, *_args):
-            pass
-
-    client_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Client)
-    threading.Thread(target=lambda: client_server.serve_forever(poll_interval=0.05), daemon=True).start()
+    client = keep_awake.FakeClient("test-host", client_keys)
+    client_server = keep_awake.serve_client(client)
+    local_server = keep_awake.serve_client(client, assets)
+    if args.keep_awake:
+        # Each machine reaches the same client. Only the first one has its key.
+        machines = [
+            {"name": name, "mac": f"02:00:00:00:20:0{index+1}", "ip": "127.0.0.1", "machine_type": "server", "description": None,
+             "turn_off_port": client_server.server_port, "can_be_turned_off": True, "inactivity_period": 0, "port_forwards": [],
+             "shutdown_auth_key": base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode() if index == 0 else None,
+             "shutdown_auth_verified": index == 0}
+            for index, name in enumerate(["Ubuntu", "Machine without key"])
+        ]
+        machines_path.write_text(json.dumps(machines, indent=2))
     metadata = {"fixture_pid": os.getpid(), "frontend_port": frontend_port, "backend_port": backend_port, "empty_port": empty_port,
-                "ports": ports, "local_ports": local_ports[3:], "machines": machines, "client_port": client_server.server_port, "long_description": LONG_DESCRIPTION, "activity_anchor": activity_anchor}
+                "ports": ports, "local_ports": local_ports[3:], "machines": machines, "client_port": client_server.server_port,
+                "client_control_url": f"http://127.0.0.1:{client_server.server_port}/__test", "local_url": f"http://127.0.0.1:{local_server.server_port}",
+                "long_description": LONG_DESCRIPTION, "activity_anchor": activity_anchor}
     (output / "fixture.json").write_text(json.dumps(metadata, indent=2))
     env = dict(os.environ, WAKEZILLA__STORAGE__MACHINES_DB_PATH=str(machines_path),
                WAKEZILLA__STORAGE__ACCESS_HISTORY_PATH=str(output / "access-history.json"),
@@ -210,6 +197,8 @@ def main():
         def proxy(self):
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length else None
+            if FAKE_KEEP_AWAKE_PROXY and self.fake_keep_awake_proxy(body):
+                return
             request = urllib.request.Request(f"http://127.0.0.1:{backend_port}{self.path}", data=body, method=self.command,
                                              headers={"Content-Type": self.headers.get("Content-Type", "application/json")})
             try:
@@ -228,6 +217,20 @@ def main():
             self.end_headers()
             self.wfile.write(data)
 
+        def fake_keep_awake_proxy(self, body):
+            reply = keep_awake.relay(self.command, self.path, body, machines_path)
+            if reply is None:
+                return False
+            status, value = reply
+            data = b"" if value is None else json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            if status != 204:
+                self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return True
+
         do_POST = proxy
         do_PUT = proxy
         do_DELETE = proxy
@@ -242,7 +245,7 @@ def main():
             try:
                 opener.open(f"http://127.0.0.1:{backend_port}/api/machines", timeout=1).close()
                 break
-            except (urllib.error.URLError, ConnectionError):
+            except OSError:
                 time.sleep(0.1)
         else:
             raise SystemExit("Backend did not start.")
@@ -259,6 +262,7 @@ def main():
         for server in servers.values():
             server.shutdown()
         client_server.shutdown()
+        local_server.shutdown()
 
 
 if __name__ == "__main__":
