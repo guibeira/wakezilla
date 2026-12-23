@@ -33,6 +33,8 @@ const MAC: &str = "02:00:00:00:00:01";
 struct FakeClient {
     key: String,
     port: u16,
+    /// Like the real client: no signature is necessary from its own computer.
+    trusts_loopback: bool,
     guard: Arc<Mutex<ReplayGuard>>,
     answers: Arc<Mutex<Vec<(StatusCode, String)>>>,
     requests: Arc<Mutex<Vec<(String, String)>>>,
@@ -41,6 +43,10 @@ struct FakeClient {
 impl FakeClient {
     /// Answers are used in order. The last one repeats.
     async fn start(answers: &[(u16, Value)]) -> Self {
+        Self::start_with(answers, false).await
+    }
+
+    async fn start_with(answers: &[(u16, Value)], trusts_loopback: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut answers: Vec<_> = answers
             .iter()
@@ -57,6 +63,7 @@ impl FakeClient {
         let client = Self {
             key: generate_key(),
             port: listener.local_addr().unwrap().port(),
+            trusts_loopback,
             guard: Default::default(),
             answers: Arc::new(Mutex::new(answers)),
             requests: Default::default(),
@@ -91,6 +98,8 @@ impl FakeClient {
         let without_body = path == "/health/secure" || path.starts_with("/machines/");
         let verified = if without_body {
             guard.verify(key, method.as_str(), path, &signed, now)
+        } else if client.trusts_loopback {
+            Ok(())
         } else {
             guard.verify_with_body(key, method.as_str(), path, &body, &signed, now)
         };
@@ -244,16 +253,18 @@ async fn a_rejected_signature_names_the_key_and_the_clock() {
     assert_key_rejected(call(state(client.machine()), "GET", "keep-awake", "").await);
 }
 
-/// A client on the proxy's computer trusts loopback and would skip the signature.
 #[tokio::test]
 async fn a_wrong_key_does_not_reach_a_client_on_this_computer() {
-    let client = FakeClient::start(&[(200, json!({}))]).await;
+    let client = FakeClient::start_with(&[(200, json!({}))], true).await;
     for ip in ["127.0.0.1", "0.0.0.0"] {
         let mut machine = machine(client.port, &generate_key());
         machine["ip"] = json!(ip);
         assert_key_rejected(call(state(machine), "GET", "keep-awake", "").await);
     }
     assert!(client.requests().is_empty());
+
+    let (status, _) = call(state(client.machine()), "GET", "keep-awake", "").await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]
