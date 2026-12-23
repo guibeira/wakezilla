@@ -226,6 +226,7 @@ body:has(.dashboard-v2) .landscape { background: linear-gradient(110deg,rgba(20,
 .keep-awake-actions .icon { width: 17px; height: 17px; }
 .process-editor { display: grid; grid-template-columns: minmax(0,1fr); gap: 20px; }
 .process-editor .search-field { flex: none; height: 46px; background: var(--input-bg); border-color: var(--input-border); }
+.process-editor .search-field:focus-within { border-color: var(--peach); }
 .process-editor .search-field input { border: 0; border-radius: 0; background: none; padding: 0; font-size: 14px; }
 .program-list { min-width: 0; }
 .program-list-heading { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 8px; font-size: 11px; color: var(--muted); }

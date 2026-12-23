@@ -27,10 +27,14 @@ const expectNoOverflow = async page => {
   });
   expect(Math.max(...size)).toBeLessThanOrEqual(1);
 };
-const refreshes = async (page, app) => (await control(page, app)).calls.filter(call => call.method === 'GET' && call.path === '/keep-awake').length;
-const waitForRefresh = async (page, app, count = 1) => {
-  const before = await refreshes(page, app);
-  await expect.poll(() => refreshes(page, app)).toBeGreaterThanOrEqual(before + count);
+const refreshes = async (page, app, path) => (await control(page, app)).calls.filter(call => call.method === 'GET' && call.path === path).length;
+const waitForRefresh = async (page, app, count = 1, path = '/keep-awake') => {
+  const before = await refreshes(page, app, path);
+  await expect.poll(() => refreshes(page, app, path)).toBeGreaterThanOrEqual(before + count);
+};
+const replaceText = async (field, text) => {
+  await field.fill('');
+  await field.pressSequentially(text);
 };
 
 test('adds a process with a disk limit, edits it and removes it', async ({ page, app }) => {
@@ -99,6 +103,151 @@ test('searches the programs and accepts one that is not running', async ({ page,
   expect((await savedRules(page, app)).process).toEqual([{ name: 'rsync' }]);
 });
 
+test('asks again before it saves a name that is not in the list', async ({ page, app }) => {
+  await openPanel(page, app);
+  await button(page, 'Add process').click();
+  const dialog = page.getByRole('dialog', { name: 'Add process', exact: true });
+  const program = dialog.getByLabel('Program', { exact: true });
+  const option = dialog.getByRole('button', { name: /^qbittorrent/ });
+  const alert = dialog.getByRole('alert');
+  await expect(option).toBeVisible();
+  const border = () => dialog.locator('.search-field').evaluate(field => getComputedStyle(field).borderTopColor);
+  const plain = await border();
+  await program.fill('QBITTORRENT');
+  await button(dialog, 'Add process').click();
+  await expect(alert).toHaveText('This name is not in the list. Choose a program from the list, or press "Add process" again to use this name.');
+  await expect(program).toBeFocused();
+  expect(await border()).not.toBe(plain);
+  await expect(alert).toBeInViewport({ ratio: 1 });
+  await expectNoOverflow(page);
+  await option.click();
+  await expect(alert).toHaveCount(0);
+
+  await program.fill('qbit');
+  await program.press('Enter');
+  await expect(alert).toBeVisible();
+  // The first message was for a different name.
+  await program.fill('qbitt');
+  await expect(alert).toHaveCount(0);
+  await program.press('Enter');
+  await expect(alert).toBeVisible();
+  expect((await savedRules(page, app)).process).toEqual([]);
+  await program.press('Enter');
+  await expect(dialog).toBeHidden();
+  expect((await savedRules(page, app)).process).toEqual([{ name: 'qbitt', min_io_kbps: 50 }]);
+
+  await button(page, 'Edit qbitt').click();
+  const editor = page.getByRole('dialog', { name: 'Edit process', exact: true });
+  await expect(editor.locator('.program-option').first()).toBeVisible();
+  await editor.getByLabel('Disk limit in KB/s', { exact: true }).fill('70');
+  await button(editor, 'Save process').click();
+  await expect(editor).toBeHidden();
+  expect((await savedRules(page, app)).process).toEqual([{ name: 'qbitt', min_io_kbps: 70 }]);
+});
+
+test('does not change a number while the user types it', async ({ page, app }) => {
+  await openPanel(page, app);
+  const wait = page.getByLabel('Wait after work ends (minutes)', { exact: true });
+  await replaceText(wait, '1e2');
+  await expect(wait).toHaveValue('1e2');
+  await waitForRefresh(page, app, 2);
+  await expect(wait).toHaveValue('1e2');
+  await button(page, 'Save changes').click();
+  await expect(page.getByRole('alert')).toHaveText('Enter the wait in minutes, from 0 to 1440.');
+  expect((await savedRules(page, app)).grace_minutes).toBe(10);
+
+  await button(page, 'Add process').click();
+  const dialog = page.getByRole('dialog', { name: 'Add process', exact: true });
+  await dialog.getByRole('button', { name: /^qbittorrent/ }).click();
+  const limit = dialog.getByLabel('Disk limit in KB/s', { exact: true });
+  for (const text of ['1.500', '1.5', '1e3', '1.000', '9223372036854775808']) {
+    await replaceText(limit, text);
+    await expect(limit).toHaveValue(text);
+    await button(dialog, 'Add process').click();
+    await waitForRefresh(page, app);
+    await expect(dialog).toBeVisible();
+    await expect(limit).toHaveValue(text);
+    expect((await savedRules(page, app)).process).toEqual([]);
+  }
+  await replaceText(limit, '1500');
+  await button(dialog, 'Add process').click();
+  await expect(dialog).toBeHidden();
+  expect((await savedRules(page, app)).process).toEqual([{ name: 'qbittorrent', min_io_kbps: 1500 }]);
+});
+
+test('shows a program that starts to use the disk and keeps the rows still under the pointer', async ({ page, app }) => {
+  const idle = Array.from({ length: 9 }, (_, index) => ({ name: `idle-${index}`, io_kbps: 0 }));
+  await control(page, app, { programs: idle });
+  await openPanel(page, app);
+  await button(page, 'Add process').click();
+  const dialog = page.getByRole('dialog', { name: 'Add process', exact: true });
+  const options = dialog.locator('.program-option');
+  await expect(options).toHaveCount(5);
+  await page.mouse.move(1, 1);
+  await control(page, app, { programs: [...idle, { name: 'download', io_kbps: 90000 }] });
+  await expect(options.first()).toHaveText(/download\s*Disk 90000 KB\/s/);
+
+  await options.nth(1).hover();
+  await control(page, app, { programs: [...idle, { name: 'download', io_kbps: 7 }, { name: 'backup', io_kbps: 500 }] });
+  await expect(options.first()).toHaveText(/download\s*Disk 7 KB\/s/);
+  await page.mouse.move(1, 1);
+  await expect(options.first()).toHaveText(/backup\s*Disk 500 KB\/s/);
+
+  await options.nth(1).focus();
+  await control(page, app, { programs: [...idle, { name: 'download', io_kbps: 900 }, { name: 'backup', io_kbps: 6 }] });
+  await expect(options.first()).toHaveText(/backup\s*Disk 6 KB\/s/);
+  await expect(options.nth(1)).toBeFocused();
+});
+
+test('adds a process one time when the answer to the first save is lost', async ({ page, app }) => {
+  await openPanel(page, app);
+  let lost = false;
+  await page.route('**/keep-awake', async route => {
+    if (lost || route.request().method() !== 'PUT') return route.fallback();
+    lost = true;
+    expect((await route.fetch()).ok()).toBeTruthy();
+    await route.fulfill({ status: 502, json: { message: 'The machine did not answer. Check that it is on.', code: 'unreachable' } });
+  });
+  await button(page, 'Add process').click();
+  const dialog = page.getByRole('dialog', { name: 'Add process', exact: true });
+  await dialog.getByRole('button', { name: /^qbittorrent/ }).click();
+  await button(dialog, 'Add process').click();
+  await expect(dialog.getByRole('alert')).toContainText('did not answer');
+  await button(dialog, 'Add process').click();
+  await expect(dialog).toBeHidden();
+  await expect(row(page, 'qbittorrent')).toHaveCount(1);
+  expect((await savedRules(page, app)).process).toEqual([{ name: 'qbittorrent', min_io_kbps: 50 }]);
+
+  // The same process again, after a change on another screen.
+  await button(page, 'Add process').click();
+  await dialog.getByRole('button', { name: /^dockerd/ }).click();
+  const both = [{ name: 'qbittorrent', min_io_kbps: 50 }, { name: 'dockerd', min_io_kbps: 50 }];
+  await control(page, app, { rules: rules(both, 5) });
+  await button(dialog, 'Add process').click();
+  await expect(dialog.getByRole('alert')).toContainText('The rules changed on another screen');
+  await button(dialog, 'Add process').click();
+  await expect(dialog).toBeHidden();
+  expect(await savedRules(page, app)).toEqual(rules(both, 5));
+});
+
+test('closes a window only on a click that starts outside', async ({ page, app }) => {
+  test.skip(page.viewportSize().width < 1000, 'The window covers the page');
+  await openPanel(page, app);
+  await button(page, 'Add process').click();
+  const dialog = page.getByRole('dialog', { name: 'Add process', exact: true });
+  const program = dialog.getByLabel('Program', { exact: true });
+  await program.fill('rsync');
+  const box = await program.boundingBox();
+  await page.mouse.move(box.x + 30, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(60, box.y, { steps: 5 });
+  await page.mouse.up();
+  await expect(program).toHaveValue('rsync');
+  await expect(dialog).toBeVisible();
+  await page.mouse.click(60, box.y);
+  await expect(dialog).toBeHidden();
+});
+
 test('keeps the machine on for a time and ends the hold', async ({ page, app }) => {
   await control(page, app, { holds: [{ id: 41, reason: 'ffmpeg', source: 'cli', pid: 1234 }] });
   await openPanel(page, app);
@@ -112,8 +261,12 @@ test('keeps the machine on for a time and ends the hold', async ({ page, app }) 
   const { calls } = await control(page, app);
   expect(JSON.parse(calls.find(call => call.path === '/holds').body)).toEqual({ reason: 'Keep on', source: 'keep_on', ttl_secs: 7200 });
 
-  await button(page, 'Release Keep on').click();
+  // The second click asks for a hold that already ended.
+  await button(page, 'Release Keep on').dblclick();
   await expect(row(page, 'Keep on')).toHaveCount(0);
+  await waitForRefresh(page, app, 2);
+  expect((await control(page, app)).calls.filter(call => call.method === 'DELETE')).toHaveLength(2);
+  await expect(page.getByRole('alert')).toHaveCount(0);
   await button(page, 'Release ffmpeg').click();
   await expect(row(page, 'ffmpeg')).toHaveCount(0);
   expect((await control(page, app)).view.holds).toEqual([]);
@@ -190,6 +343,7 @@ test('asks before a shutdown stops work', async ({ page, app }) => {
   await expect(dialog.getByRole('listitem')).toHaveText(['process qbittorrent I/O 504 KB/s']);
   await expect(button(dialog, 'Shut down anyway')).toBeEnabled();
   await expectNoOverflow(page);
+  await expect(button(dialog.locator('.modal-actions'), 'Close')).toHaveCount(0);
   expect(await shutdowns()).toEqual(['/machines/turn-off']);
   await button(dialog, 'Keep it on').click();
   await expect(dialog).toBeHidden();
@@ -197,7 +351,11 @@ test('asks before a shutdown stops work', async ({ page, app }) => {
 
   await button(page, 'Shut down').click();
   await button(page.getByRole('dialog'), 'Shut down').click();
+  await expect(button(dialog, 'Shut down anyway')).toBeEnabled();
+  await control(page, app, { delay: 1 });
   await button(dialog, 'Shut down anyway').click();
+  await expect(button(dialog.locator('.modal-actions'), 'Close')).toBeVisible();
+  await expect(button(dialog, 'Keep it on')).toHaveCount(0);
   await expect(dialog).toBeHidden();
   expect(await shutdowns()).toEqual(['/machines/turn-off', '/machines/turn-off', '/machines/turn-off/force']);
   await expect(page.getByRole('heading', { name: 'Ubuntu is off', exact: true })).toBeVisible();
@@ -210,6 +368,10 @@ test('keeps the shutdown dialog open until the machine answers', async ({ page, 
   const dialog = page.getByRole('dialog', { name: 'Shut down Ubuntu?', exact: true });
   await button(dialog, 'Shut down').click();
   await expect(button(dialog, 'Please wait...')).toBeDisabled();
+  // The command is on its way, so this button cannot cancel it.
+  const actions = dialog.locator('.modal-actions');
+  await expect(button(actions, 'Close')).toBeVisible();
+  await expect(button(actions, 'Cancel')).toHaveCount(0);
   await expect(dialog).toBeHidden();
   await expect(page.locator('.toast')).toContainText('Command sent.');
 });
@@ -392,7 +554,10 @@ test('opens the local page without any dashboard request', async ({ page, app })
   await button(page, '4 hours').click();
   await button(page, 'Release Keep on').click();
   await expect(row(page, 'Keep on')).toHaveCount(0);
-  await waitForRefresh(page, app);
+  await page.getByRole('link', { name: 'Wakezilla home', exact: true }).click();
+  await waitForRefresh(page, app, 2);
+  await expect(page).toHaveURL(`${app.fixture.local_url}/local`);
+  await expect(row(page, 'dockerd')).toBeVisible();
   expect(paths.filter(path => path.startsWith('/api'))).toEqual([]);
   expect((await control(page, app)).calls.every(call => call.local && !call.path.startsWith('/api'))).toBe(true);
 

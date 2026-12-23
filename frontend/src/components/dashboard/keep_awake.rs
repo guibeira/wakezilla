@@ -102,27 +102,28 @@ impl KeepAwake {
         let result = api::save_keep_awake(&self.source.get_value(), &update).await;
         self.epoch.update_value(|epoch| *epoch += 1);
         match result {
-            Ok(view) => {
-                self.show(view);
-                // A save from this screen must not make its own unsaved text look outdated.
-                self.draft.update(|draft| {
-                    if let Some(draft) = draft
-                        && draft.base.revision == update.revision
-                    {
-                        draft.base = self.rules();
-                    }
-                });
-                Ok(())
-            }
+            Ok(view) => self.show(view),
             Err(mut error) => {
-                if error.code == Some(KeepAwakeErrorCode::StaleRevision) {
-                    self.refresh().await;
+                if error.code != Some(KeepAwakeErrorCode::StaleRevision) {
+                    return Err(error);
+                }
+                self.refresh().await;
+                if !already_saved(&self.rules(), &update) {
                     error.message =
                         "The rules changed on another screen. Check them and try again.".into();
+                    return Err(error);
                 }
-                Err(error)
             }
         }
+        // A save from this screen must not make its own unsaved text look outdated.
+        self.draft.update(|draft| {
+            if let Some(draft) = draft
+                && draft.base.revision == update.revision
+            {
+                draft.base = self.rules();
+            }
+        });
+        Ok(())
     }
 
     fn change_holds(self, change: impl Future<Output = Result<(), KeepAwakeError>> + 'static) {
@@ -144,6 +145,11 @@ impl KeepAwake {
             }))
         });
     }
+}
+
+/// The machine has the rules of this update from a try whose answer was lost.
+fn already_saved(current: &UpdateKeepAwake, update: &UpdateKeepAwake) -> bool {
+    current.revision != update.revision && current.rules == update.rules
 }
 
 /// A hidden page waits until the user comes back.
@@ -616,11 +622,15 @@ fn HoldRow(holds: Memo<Vec<Hold>>, hold: Hold, on_release: Callback<u64>) -> imp
 #[component]
 fn BeforeShutdown(state: KeepAwake, locked: Signal<bool>) -> impl IntoView {
     let view = move || state.view.get().unwrap_or_default();
-    let minutes = Memo::new(move |_| {
-        state
+    // Keeps its value while the user types, because a write changes the text in a number field.
+    let minutes = Memo::new(move |shown: Option<&String>| {
+        let typed = state
             .draft
-            .with(|draft| draft.as_ref().and_then(|draft| draft.minutes.clone()))
-            .unwrap_or_else(|| view().rules.grace_minutes.to_string())
+            .with(|draft| draft.as_ref().and_then(|draft| draft.minutes.clone()));
+        match typed {
+            Some(typed) => shown.cloned().unwrap_or(typed),
+            None => view().rules.grace_minutes.to_string(),
+        }
     });
     let respect_locks = Memo::new(move |_| {
         state
@@ -642,21 +652,22 @@ fn BeforeShutdown(state: KeepAwake, locked: Signal<bool>) -> impl IntoView {
         if saving.get_untracked() {
             return;
         }
-        let mut update = state
-            .draft
-            .with_untracked(|draft| draft.as_ref().map(|draft| draft.base.clone()))
-            .unwrap_or_else(|| state.rules());
-        let Ok(wait) = minutes.get_untracked().trim().parse() else {
-            error.set(Some(format!(
-                "Enter the wait in minutes, from 0 to {MAX_GRACE_MINUTES}."
-            )));
-            return;
-        };
-        update.rules.grace_minutes = wait;
-        update.rules.respect_system_locks = state
-            .draft
-            .with_untracked(|draft| draft.as_ref().and_then(|draft| draft.locks))
-            .unwrap_or(update.rules.respect_system_locks);
+        let mut update = state.rules();
+        if let Some(draft) = state.draft.get_untracked() {
+            update = draft.base;
+            if let Some(minutes) = draft.minutes {
+                let Ok(wait) = minutes.trim().parse() else {
+                    error.set(Some(format!(
+                        "Enter the wait in minutes, from 0 to {MAX_GRACE_MINUTES}."
+                    )));
+                    return;
+                };
+                update.rules.grace_minutes = wait;
+            }
+            if let Some(locks) = draft.locks {
+                update.rules.respect_system_locks = locks;
+            }
+        }
         saving.set(true);
         error.set(None);
         feedback.set("");
@@ -904,6 +915,22 @@ mod tests {
             headline(&view, "NAS").1,
             "Shutdown is possible when the work ends."
         );
+    }
+
+    #[test]
+    fn a_save_with_a_lost_answer_is_not_a_change_on_another_screen() {
+        let update = |revision: &str, process| UpdateKeepAwake {
+            revision: revision.into(),
+            rules: KeepAwakeRules {
+                process,
+                ..Default::default()
+            },
+        };
+        let sent = update("a", vec![rule("rsync")]);
+        assert!(already_saved(&update("b", vec![rule("rsync")]), &sent));
+        assert!(!already_saved(&update("b", vec![rule("dockerd")]), &sent));
+        // The refresh failed, so these rules are not from the machine.
+        assert!(!already_saved(&sent, &sent));
     }
 
     #[test]
