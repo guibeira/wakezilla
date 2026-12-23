@@ -15,7 +15,7 @@ use wakezilla_common::{
 };
 
 use crate::{
-    proxy_server,
+    forward, proxy_server,
     web::{self, AppState, Machine},
 };
 
@@ -425,6 +425,12 @@ async fn mutate_service(
         }
         if expected.as_ref().map(|s| &s.name) != Some(&service.name) {
             service.name_source = ServiceNameSource::Manual;
+        }
+        if forward::is_local_client((machine.ip, service.target_port).into(), &state.config) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                forward::LOCAL_CLIENT_TARGET,
+            ));
         }
         machine
             .port_forwards

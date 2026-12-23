@@ -275,6 +275,13 @@ async fn import(
                 ),
             ));
         }
+        if crate::forward::is_local_client((machine.ip, result.target_port).into(), &state.config) {
+            return Err(ApiError::service(
+                StatusCode::BAD_REQUEST,
+                &selection.result_id,
+                crate::forward::LOCAL_CLIENT_TARGET,
+            ));
+        }
         // Keep the actual socket: a check followed by a later bind would race other processes.
         let listener = web::reserve_proxy_listener(selection.local_port).map_err(|_| {
             ApiError::service(

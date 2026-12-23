@@ -574,3 +574,14 @@ async fn a_forward_to_the_local_client_cannot_be_saved() {
     let message = body["errors"]["port_forwards"][0].as_str().unwrap();
     assert!(!message.contains("Wakezilla client"), "{message}");
 }
+
+#[tokio::test]
+async fn a_service_on_the_local_client_cannot_be_saved() {
+    let mut state = state(machine(9, &generate_key()));
+    Arc::make_mut(&mut state.config).server.client_port = 4_112;
+    let service = r#"{"name":"Page","local_port":45124,"target_port":4112,"protocol":"http","name_source":"manual"}"#;
+    let (status, body) = call(state.clone(), "POST", "services", service).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("Wakezilla client"));
+    assert!(state.machines.read().await[0].port_forwards.is_empty());
+}
