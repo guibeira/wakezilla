@@ -2,7 +2,7 @@ use super::{
     browser,
     history::HistoryPanel,
     setup::SetupPanel,
-    state::{DashboardState, MachineStatus, client_ready},
+    state::{DashboardState, DialogView, MachineStatus, client_ready},
     widgets::{
         ErrorMessage, Hardware, Icon, MACHINE_TYPES, ModalHeader, Status, parse_type, type_value,
     },
@@ -22,7 +22,6 @@ enum Pane {
     Setup,
     History,
     Delete,
-    Shutdown,
 }
 
 #[derive(Clone)]
@@ -200,7 +199,6 @@ pub fn MachineDialog(
         Pane::Setup => "Set up your machine".into(),
         Pane::History => format!("Access history for {}", stored.get().name),
         Pane::Delete => format!("Delete {}?", stored.get().name),
-        Pane::Shutdown => format!("Shut down {}?", stored.get().name),
         Pane::Edit => {
             if creating.get() {
                 "Add machine".into()
@@ -381,7 +379,7 @@ pub fn MachineDialog(
                                 <button
                                     class="button button-primary"
                                     disabled=pending
-                                    on:click=move |_| state.power(stored.get_untracked(), true)
+                                    on:click=move |_| state.wake(stored.get_untracked())
                                 >
                                     <Icon name="power" />
                                     {move || {
@@ -404,7 +402,15 @@ pub fn MachineDialog(
                             <button
                                 class="button"
                                 disabled=pending
-                                on:click=move |_| pane.set(Pane::Shutdown)
+                                on:click=move |_| {
+                                    state
+                                        .dialog
+                                        .set(
+                                            Some(DialogView::Shutdown {
+                                                machine: Box::new(stored.get_untracked()),
+                                            }),
+                                        )
+                                }
                             >
                                 <Icon name="power" />
                                 {move || if pending() { "Please wait..." } else { "Shut down" }}
@@ -787,29 +793,6 @@ pub fn MachineDialog(
                             on:click=delete
                         >
                             "Delete machine"
-                        </button>
-                    </div>
-                }
-                    .into_any()
-            }
-            Pane::Shutdown => {
-                view! {
-                    <p class="about-text">
-                        "This machine's services will be unavailable after shutdown."
-                    </p>
-                    <div class="modal-actions">
-                        <button class="button" on:click=move |_| pane.set(Pane::Edit)>
-                            "Back"
-                        </button>
-                        <button
-                            class="button button-primary"
-                            disabled=pending
-                            on:click=move |_| {
-                                state.power(stored.get_untracked(), false);
-                                pane.set(Pane::Edit);
-                            }
-                        >
-                            "Shut down machine"
                         </button>
                     </div>
                 }

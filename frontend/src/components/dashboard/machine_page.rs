@@ -1,11 +1,15 @@
 use super::{
     catalog::{MachineGlyph, ServiceCatalog},
     history::HistoryPanel,
+    keep_awake::KeepAwakePanel,
     machine::MachineDialog,
     state::{DashboardRoute, DashboardState, DialogView, MachineStatus, client_ready},
     widgets::{Icon, MACHINE_TYPES},
 };
-use crate::{api, models::Machine};
+use crate::{
+    api::{self, KeepAwakeSource},
+    models::Machine,
+};
 use leptos::prelude::*;
 
 #[component]
@@ -142,7 +146,7 @@ fn MachineDashboard(
             return;
         };
         if state.status(&machine.mac) != MachineStatus::Online {
-            state.power(machine, true);
+            state.wake(machine);
         } else {
             match shutdown_readiness() {
                 Some(Ok(true)) => state.dialog.set(Some(DialogView::Shutdown {
@@ -155,9 +159,10 @@ fn MachineDashboard(
         }
     };
 
-    const TABS: [(&str, &str, &str); 3] = [
+    const TABS: [(&str, &str, &str); 4] = [
         ("services", "Services", "grid"),
         ("activity", "Activity", "activity"),
+        ("keep-awake", "Keep awake", "coffee"),
         ("settings", "Settings", "sliders"),
     ];
     let on_tab_key = move |position: usize, event: web_sys::KeyboardEvent| {
@@ -219,6 +224,32 @@ fn MachineDashboard(
                     show_back=false
                     sync_service_query=true
                     on_back=Callback::new(move |()| state.go(route("services")))
+                />
+            </section>
+        }
+        .into_any(),
+        "keep-awake" => view! {
+            <section class="machine-keep-awake">
+                <div class="section-heading">
+                    <div>
+                        <h1>"Keep awake"</h1>
+                        <p>
+                            {move || {
+                                format!(
+                                    "{} stays on while its work is not finished.",
+                                    machine_name(),
+                                )
+                            }}
+                        </p>
+                    </div>
+                </div>
+                <KeepAwakePanel
+                    source=KeepAwakeSource::Proxy {
+                        mac: mac.get_value(),
+                    }
+                    view=RwSignal::new(None)
+                    machine=Signal::derive(machine_name)
+                    dashboard=state
                 />
             </section>
         }
