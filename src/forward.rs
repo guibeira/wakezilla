@@ -174,31 +174,9 @@ impl TurnOffLimiter {
         machines.insert(machine.mac.clone(), config);
     }
 
-    #[allow(dead_code)]
+    /// An edit starts a new inactivity window and ends a retry chain.
     pub fn update_machine(&self, machine: &Machine, turn_off_port: u16) {
-        if !machine.can_be_turned_off || machine.inactivity_period == 0 {
-            self.remove_machine(&machine.mac);
-            return;
-        }
-        let window_minutes = machine.inactivity_period;
-        let window_secs = window_minutes.saturating_mul(60);
-        let mut machines = self.machines.lock().unwrap();
-        if let Some(config) = machines.get_mut(&machine.mac) {
-            // Update existing configuration
-            config.ip = machine.ip;
-            config.window = Duration::from_secs(window_secs as u64);
-            config.turn_off_port = turn_off_port;
-            config.shutdown_auth_key = machine.shutdown_auth_key.clone();
-            config.restart_window();
-            debug!(
-                "Updated inactivity monitoring configuration for machine {} (IP: {}): {}min",
-                machine.mac, machine.ip, machine.inactivity_period
-            );
-        } else {
-            // Machine not found, initialize it
-            drop(machines);
-            self.initialize_machine(machine, turn_off_port);
-        }
+        self.initialize_machine(machine, turn_off_port);
     }
 
     pub fn remove_machine(&self, mac: &str) {
@@ -223,11 +201,15 @@ impl TurnOffLimiter {
         }
     }
 
-    /// Stop asking a machine that was just turned off by hand. Without this, a retry could
-    /// turn it off again after somebody wakes it.
+    /// Stop asking a machine that the user just turned off or woke. Without this, an old
+    /// retry could turn it off again. A window that still runs is not changed.
     pub fn cancel_retries(&self, mac: &str) {
         let mut machines = self.machines.lock().unwrap();
-        if let Some(config) = machines.get_mut(mac).filter(|c| c.failures.is_some()) {
+        // No next attempt means that the answer to a request can still arrive.
+        if let Some(config) = machines
+            .get_mut(mac)
+            .filter(|config| config.failures.is_some() || config.next_attempt.is_none())
+        {
             config.next_attempt = None;
             config.failures = None;
             config.generation = next_generation();
@@ -610,6 +592,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
+    use tower::ServiceExt;
     use wakezilla_common::AwakeState;
 
     const MONITORED_MAC: &str = "02:00:00:00:00:01";
@@ -617,7 +600,7 @@ mod tests {
     fn monitored_machine(minutes: u32) -> Machine {
         serde_json::from_value(serde_json::json!({
             "mac": MONITORED_MAC, "ip": "127.0.0.1", "name": "test",
-            "description": null, "turn_off_port": 3001, "can_be_turned_off": true,
+            "description": null, "turn_off_port": 9, "can_be_turned_off": true,
             "inactivity_period": minutes, "port_forwards": []
         }))
         .expect("valid test machine")
@@ -677,6 +660,51 @@ mod tests {
             }
         }
 
+        /// The real clock and the simulated clock agree at `seconds`.
+        fn started_ago(
+            seconds: u64,
+            answers: impl IntoIterator<Item = Result<TurnOffOutcome>>,
+        ) -> Self {
+            let mut simulation = Self::new(answers);
+            simulation.start -= Duration::from_secs(seconds);
+            simulation
+                .limiter
+                .record_access(MONITORED_MAC, simulation.start);
+            simulation
+        }
+
+        /// Send a request without a body to the dashboard API of this limiter.
+        async fn post(&self, machine: Machine, action: &str) -> Machine {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = Config::default();
+            config.wol.default_broadcast_ip = "127.0.0.1".into();
+            config.storage.machines_db_path = directory
+                .path()
+                .join("machines.json")
+                .to_string_lossy()
+                .into_owned();
+            let state = crate::web::AppState {
+                machines: Arc::new(RwLock::new(vec![machine])),
+                proxies: Default::default(),
+                service_scans: Default::default(),
+                config: Arc::new(config),
+                turn_off_limiter: Arc::new(self.limiter.clone()),
+                monitor_handle: Default::default(),
+                access_log: Arc::new(RwLock::new(AccessLog::new(10))),
+            };
+            let request =
+                axum::http::Request::post(format!("/api/machines/{MONITORED_MAC}/{action}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+            let response = crate::proxy_server::api_routes(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let machines = state.machines.read().await;
+            machines[0].clone()
+        }
+
         fn now(&self) -> Instant {
             self.start + Duration::from_secs(self.elapsed)
         }
@@ -730,12 +758,72 @@ mod tests {
     }
 
     #[test]
-    fn editing_the_machine_cancels_the_chain() {
-        let mut simulation = Simulation::new([refused(200), accepted()]);
+    fn editing_the_machine_starts_a_new_window() {
+        for first in [refused(600), accepted()] {
+            let mut simulation = Simulation::started_ago(200, [first, accepted()]);
+            simulation.run_until(200);
+            simulation.limiter.update_machine(&monitored_machine(1), 9);
+            simulation.run_until(5_000);
+            let asked_at = simulation.asked_at;
+            assert!(matches!(asked_at[..], [60, 260..=270]), "{asked_at:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_through_a_forward_starts_a_new_window() {
+        let mut simulation = Simulation::started_ago(200, [refused(600), accepted()]);
+        simulation.run_until(200);
+
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = forwarder.local_addr().unwrap();
+        let remote = target.local_addr().unwrap();
+        let limiter = simulation.limiter.clone();
+        let (_stop, stopped) = watch::channel(true);
+        tokio::spawn(async move {
+            let access_log = Arc::new(RwLock::new(AccessLog::new(10)));
+            let config = Arc::new(Config::default());
+            limiter
+                .proxy_listener(
+                    forwarder,
+                    remote,
+                    monitored_machine(1),
+                    stopped,
+                    config,
+                    access_log,
+                )
+                .await
+        });
+        let _connection = tokio::net::TcpStream::connect(address).await.unwrap();
+        target.accept().await.unwrap();
+
+        simulation.run_until(5_000);
+        let asked_at = simulation.asked_at;
+        assert!(matches!(asked_at[..], [60, 260..=270]), "{asked_at:?}");
+    }
+
+    #[tokio::test]
+    async fn waking_the_machine_ends_the_chain() {
+        let mut simulation = Simulation::new([refused(600)]);
         simulation.run_until(100);
-        simulation.limiter.update_machine(&monitored_machine(10), 9);
-        simulation.run_until(10_000);
-        assert_eq!(simulation.asked_at, [60, 600]);
+        simulation.post(monitored_machine(1), "wake").await;
+        simulation.run_until(5_000);
+        assert_eq!(simulation.asked_at, [60]);
+    }
+
+    #[tokio::test]
+    async fn a_manual_shutdown_through_the_api_ends_the_chain() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut machine = monitored_machine(1);
+        machine.turn_off_port = Some(listener.local_addr().unwrap().port());
+        let client = axum::Router::new().fallback(|| async { "ok" });
+        tokio::spawn(async move { axum::serve(listener, client).await });
+
+        let mut simulation = Simulation::new([refused(600)]);
+        simulation.run_until(100);
+        simulation.post(machine, "remote-turn-off").await;
+        simulation.run_until(5_000);
+        assert_eq!(simulation.asked_at, [60]);
     }
 
     #[test]
@@ -826,6 +914,18 @@ mod tests {
         simulation.limiter.cancel_retries(MONITORED_MAC);
         simulation.run_until(5_000);
         assert_eq!(simulation.asked_at, [60]);
+    }
+
+    #[test]
+    fn a_manual_shutdown_cancels_the_first_request_in_flight() {
+        let mut simulation = Simulation::new([]);
+        simulation.elapsed = 60;
+        let old = simulation.limiter.take_due(simulation.now());
+        simulation.limiter.cancel_retries(MONITORED_MAC);
+        simulation
+            .limiter
+            .settle(&old[0], refused(5), simulation.now());
+        simulation.run_until(5_000);
     }
 
     #[tokio::test]

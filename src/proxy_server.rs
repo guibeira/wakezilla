@@ -1024,6 +1024,7 @@ async fn api_wake_machine(
     State(state): State<AppState>,
     Path(mac): Path<String>,
 ) -> impl IntoResponse {
+    state.turn_off_limiter.cancel_retries(&mac);
     let (status, message) = execute_wake(&state, &mac).await;
     (
         status,
