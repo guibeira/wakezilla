@@ -31,6 +31,7 @@ pub struct Process {
     pub kernel_thread: bool,
     /// Bytes read and written on disk since the process started.
     pub io_total: u64,
+    pub age: Duration,
 }
 
 impl Process {
@@ -60,7 +61,7 @@ fn same_name(actual: &str, wanted: &str, windows: bool) -> bool {
     bare(actual) == bare(wanted)
 }
 
-/// Every live process. Zombies already ended, so they are left out.
+/// Every live process.
 pub fn running() -> Vec<Process> {
     read(ProcessesToUpdate::All)
 }
@@ -91,7 +92,7 @@ fn read(which: ProcessesToUpdate<'_>) -> Vec<Process> {
     system
         .processes()
         .values()
-        .filter(|p| !matches!(p.status(), ProcessStatus::Zombie | ProcessStatus::Dead))
+        .filter(|p| !has_ended(p))
         .map(|p| {
             let disk = p.disk_usage();
             Process {
@@ -109,9 +110,23 @@ fn read(which: ProcessesToUpdate<'_>) -> Vec<Process> {
                 io_total: disk
                     .total_read_bytes
                     .saturating_add(disk.total_written_bytes),
+                age: Duration::from_secs(p.run_time()),
             }
         })
         .collect()
+}
+
+fn has_ended(process: &sysinfo::Process) -> bool {
+    match process.status() {
+        ProcessStatus::Dead => true,
+        // Linux also shows this state when only the main thread ended.
+        ProcessStatus::Zombie if cfg!(target_os = "linux") => {
+            std::fs::read_dir(format!("/proc/{}/task", process.pid()))
+                .map_or(true, |threads| threads.count() <= 1)
+        }
+        ProcessStatus::Zombie => true,
+        _ => false,
+    }
 }
 
 /// Disk use between two readings.
@@ -128,9 +143,10 @@ impl Sample {
         let rates = previous
             .filter(|previous| now - previous.at <= MAX_SAMPLE_AGE)
             .map(|previous| {
-                let rate = |p: &Process| {
-                    let before = previous.totals.get(&p.id).copied().unwrap_or(0);
-                    per_second(p.io_total.saturating_sub(before), now - previous.at)
+                let time = now - previous.at;
+                let rate = |p: &Process| match previous.totals.get(&p.id) {
+                    Some(before) => per_second(p.io_total.saturating_sub(*before), time),
+                    None => rate_since_start(p, time),
                 };
                 processes.iter().map(|p| (p.id, rate(p))).collect()
             });
@@ -145,16 +161,21 @@ impl Sample {
         self.rates.is_some() && now - self.at <= MAX_SAMPLE_AGE
     }
 
-    /// Bytes per second. A process that started after the sample counts from the sample.
+    /// Bytes per second.
     pub fn rate(&self, process: &Process, now: Instant) -> Option<u64> {
         let rates = self.rates.as_ref().filter(|_| self.has_rates(now))?;
         Some(
             rates
                 .get(&process.id)
                 .copied()
-                .unwrap_or_else(|| per_second(process.io_total, now - self.at)),
+                .unwrap_or_else(|| rate_since_start(process, now - self.at)),
         )
     }
+}
+
+/// For a process that is not in the reading from `time` ago.
+fn rate_since_start(process: &Process, time: Duration) -> u64 {
+    per_second(process.io_total, time.min(process.age))
 }
 
 fn per_second(bytes: u64, time: Duration) -> u64 {
@@ -191,6 +212,7 @@ pub(super) mod tests {
             args: name.into(),
             kernel_thread: false,
             io_total: 0,
+            age: Duration::from_secs(3600),
         }
     }
 
@@ -266,6 +288,49 @@ pub(super) mod tests {
         child.wait().unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_without_its_main_thread_still_counts() {
+        extern "C" fn work(_: *mut libc::c_void) -> *mut libc::c_void {
+            unsafe { libc::pause() };
+            std::ptr::null_mut()
+        }
+        // SAFETY: the child calls only C functions that work after a fork. The
+        // system call ends its main thread, and the alarm ends a forgotten child.
+        let pid = unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::alarm(60);
+                let mut thread = 0;
+                libc::pthread_create(&mut thread, std::ptr::null(), work, std::ptr::null_mut());
+                libc::syscall(libc::SYS_exit, 0);
+            }
+            pid
+        };
+        assert!(pid > 0);
+        let pid = pid as u32;
+        let is_zombie = || {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            stat.rsplit_once(") ").unwrap().1.starts_with('Z')
+        };
+        let wait_for = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !done() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for(&is_zombie);
+        let (zombie, alive) = (is_zombie(), find(pid).is_some());
+        // SAFETY: this is the child from above, and nobody collected it yet.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        wait_for(&|| find(pid).is_none());
+        let ended = find(pid).is_none();
+        unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), 0) };
+        assert!(zombie);
+        assert!(alive);
+        assert!(ended);
+    }
+
     #[cfg(unix)]
     #[test]
     fn exec_changes_the_name() {
@@ -333,6 +398,28 @@ pub(super) mod tests {
             ..process(7, "app")
         };
         assert_eq!(second.rate(&new, at(25)), Some(100_000));
+    }
+
+    #[tokio::test]
+    async fn a_new_process_is_measured_over_its_own_age() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let backup = |age, io_total| Process {
+            io_total,
+            age: Duration::from_secs(age),
+            ..process(7, "backup")
+        };
+        let first = Sample::take(None, &[], start);
+        let second = Sample::take(Some(&first), &[backup(5, 4_000_000)], at(15));
+        assert_eq!(second.rate(&backup(5, 4_000_000), at(15)), Some(800_000));
+
+        // From now on the time between the samples counts.
+        let third = Sample::take(Some(&second), &[backup(6, 5_500_000)], at(30));
+        assert_eq!(third.rate(&backup(6, 5_500_000), at(30)), Some(100_000));
+
+        // It started after the last sample.
+        let empty = Sample::take(Some(&first), &[], at(15));
+        assert_eq!(empty.rate(&backup(4, 4_000_000), at(25)), Some(1_000_000));
     }
 
     #[tokio::test]

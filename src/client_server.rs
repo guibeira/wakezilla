@@ -30,6 +30,7 @@ use crate::system;
 const TURN_OFF: &str = "/machines/turn-off";
 const FORCE_TURN_OFF: &str = "/machines/turn-off/force";
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const SHUTTING_DOWN: (StatusCode, &str) = (StatusCode::OK, "Shutting down this machine");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PowerRequest {
@@ -63,6 +64,13 @@ struct ClientState {
     power: PowerAction,
 }
 
+impl ClientState {
+    fn power(&self) -> impl FnOnce(bool) + Send + 'static {
+        let power = self.power.clone();
+        move |ignore_locks| power(PowerRequest { ignore_locks })
+    }
+}
+
 pub fn build_router(shutdown_key: Option<String>) -> Router {
     let rules_path = crate::config::StorageConfig::default().keep_awake_path();
     build_router_with(ClientOptions::for_this_machine(shutdown_key, rules_path))
@@ -88,7 +96,8 @@ pub fn build_router_with(options: ClientOptions) -> Router {
         .route(TURN_OFF, post(turn_off_machine))
         .route(FORCE_TURN_OFF, post(force_turn_off_machine))
         .merge(keep_awake)
-        .fallback(get(local_page))
+        // An empty 404 tells the proxy that this client does not know a route.
+        .fallback(get(local_page).fallback(|| async { StatusCode::NOT_FOUND }))
         .with_state(state)
 }
 
@@ -147,8 +156,8 @@ async fn turn_off_machine(State(state): State<ClientState>, headers: HeaderMap) 
     if let Err(refusal) = authorize_turn_off(&state, TURN_OFF, &headers).await {
         return refusal.into_response();
     }
-    match state.keep_awake.request_shutdown().await {
-        Ok(ignore_locks) => shut_down(&state, ignore_locks),
+    match state.keep_awake.request_shutdown(state.power()).await {
+        Ok(()) => SHUTTING_DOWN.into_response(),
         Err(mut refusal) => {
             info!(
                 "automatic shutdown must wait: {:?} {:?}, retry in {} s",
@@ -167,13 +176,8 @@ async fn force_turn_off_machine(State(state): State<ClientState>, headers: Heade
     if let Err(refusal) = authorize_turn_off(&state, FORCE_TURN_OFF, &headers).await {
         return refusal.into_response();
     }
-    state.keep_awake.force_shutdown().await;
-    shut_down(&state, true)
-}
-
-fn shut_down(state: &ClientState, ignore_locks: bool) -> Response {
-    (state.power)(PowerRequest { ignore_locks });
-    (StatusCode::OK, "Shutting down this machine").into_response()
+    state.keep_awake.force_shutdown(state.power()).await;
+    SHUTTING_DOWN.into_response()
 }
 
 async fn authorize_turn_off(

@@ -23,6 +23,9 @@ use rules::RulesFile;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 /// Longer than the wait before the suspend, so no hold is accepted and then cut.
 const SHUTDOWN_COUNTDOWN: Duration = Duration::from_secs(10);
+/// Together these keep a refusal below the 64 KiB that the proxy reads.
+const MAX_HOLDS: usize = 100;
+const MAX_REASON_CHARS: usize = 100;
 
 #[derive(Debug)]
 pub enum Error {
@@ -32,9 +35,13 @@ pub enum Error {
     Write(std::io::Error),
 }
 
+/// Reads the system locks. `None` where this computer has none to read.
+type LockReader = Arc<dyn Fn() -> Option<anyhow::Result<Vec<String>>> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct KeepAwake {
     state: Arc<Mutex<State>>,
+    read_locks: LockReader,
 }
 
 struct State {
@@ -43,8 +50,13 @@ struct State {
     last_hold_id: u64,
     sample: Option<Sample>,
     work: Work,
-    countdown_until: Option<Instant>,
+    countdown: Option<Countdown>,
     locks_failed: bool,
+}
+
+struct Countdown {
+    until: Instant,
+    ignore_locks: bool,
 }
 
 struct ActiveHold {
@@ -66,18 +78,31 @@ impl ActiveHold {
 impl KeepAwake {
     /// Loads the rules and samples until the last clone is dropped. Needs a Tokio runtime.
     pub fn start(rules_path: PathBuf) -> Self {
+        let read_locks = || locks::supported().then(locks::active);
+        Self::with_lock_reader(rules_path, Arc::new(read_locks))
+    }
+
+    fn with_lock_reader(rules_path: PathBuf, read_locks: LockReader) -> Self {
         let state = Arc::new(Mutex::new(State::new(RulesFile::load(rules_path))));
-        let weak = Arc::downgrade(&state);
+        let guard = Self { state, read_locks };
+        let weak = Arc::downgrade(&guard.state);
+        let read_locks = guard.read_locks.clone();
         tokio::spawn(async move {
             let mut ticks = tokio::time::interval(SAMPLE_INTERVAL);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 ticks.tick().await;
                 let Some(state) = weak.upgrade() else { return };
-                KeepAwake { state }.with_locks(State::sample).await;
+                let read_locks = read_locks.clone();
+                let guard = Self { state, read_locks };
+                // One failed sample must not end the ones after it.
+                let sample = async move { guard.with_locks(State::sample).await };
+                if let Err(error) = tokio::spawn(sample).await {
+                    tracing::error!("Could not sample the processes: {error}");
+                }
             }
         });
-        Self { state }
+        guard
     }
 
     pub async fn view(&self) -> KeepAwakeView {
@@ -89,29 +114,38 @@ impl KeepAwake {
         Ok(self.view().await)
     }
 
-    /// Accepts an automatic shutdown or says why it must wait. The result tells
-    /// whether the suspend must ignore system locks.
-    pub async fn request_shutdown(&self) -> Result<bool, TurnOffRefusal> {
+    /// Accepts an automatic shutdown or says why it must wait. `power` learns
+    /// whether the suspend must ignore system locks. It runs with the decision, so
+    /// a caller that leaves cannot separate them.
+    pub async fn request_shutdown(
+        &self,
+        power: impl FnOnce(bool) + Send + 'static,
+    ) -> Result<(), TurnOffRefusal> {
         self.with_locks(|state, locks| {
-            let decision = state.evaluate(&locks);
-            if decision.state != AwakeState::Idle {
-                return Err(TurnOffRefusal {
-                    state: decision.state,
-                    reasons: decision.reasons,
-                    retry_after_secs: decision.retry_after_secs,
-                });
+            let ignore_locks = !state.file.rules.respect_system_locks;
+            if !state.is_shutting_down(ignore_locks) {
+                let decision = state.evaluate(&locks);
+                if decision.state != AwakeState::Idle {
+                    return Err(TurnOffRefusal {
+                        state: decision.state,
+                        reasons: decision.reasons,
+                        retry_after_secs: decision.retry_after_secs,
+                    });
+                }
+                state.shut_down(ignore_locks, power);
             }
-            state.start_countdown();
-            Ok(!state.file.rules.respect_system_locks)
+            Ok(())
         })
         .await
     }
 
     /// Ends timed holds too. The machine would wake up tomorrow still held by them.
-    pub async fn force_shutdown(&self) {
+    pub async fn force_shutdown(&self, power: impl FnOnce(bool) + Send + 'static) {
         self.with_state(|state| {
             state.holds.retain(|_, hold| hold.owner.is_some());
-            state.start_countdown();
+            if !state.is_shutting_down(true) {
+                state.shut_down(true, power);
+            }
         })
         .await
     }
@@ -169,11 +203,11 @@ impl KeepAwake {
         &self,
         work: impl FnOnce(&mut State, Vec<String>) -> T + Send + 'static,
     ) -> T {
-        let state = self.state.clone();
+        let (state, read_locks) = (self.state.clone(), self.read_locks.clone());
         blocking(move || {
             // Asked while the state is free, because systemd can be slow to answer.
-            let wanted = lock(&state).file.rules.respect_system_locks && locks::supported();
-            let locks = wanted.then(locks::active);
+            let wanted = lock(&state).file.rules.respect_system_locks;
+            let locks = if wanted { read_locks() } else { None };
             let mut state = lock(&state);
             let locks = state.known_locks(locks);
             work(&mut state, locks)
@@ -186,6 +220,15 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tokio::task::spawn_blocking(work)
         .await
         .expect("keep-awake work must not panic")
+}
+
+/// Cuts a long reason. A refusal would leave the work without protection.
+fn short(mut reason: String) -> String {
+    if let Some((end, _)) = reason.char_indices().nth(MAX_REASON_CHARS) {
+        reason.truncate(end);
+        reason.push('…');
+    }
+    reason
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -206,7 +249,7 @@ impl State {
             last_hold_id: 0,
             sample: None,
             work,
-            countdown_until: None,
+            countdown: None,
             locks_failed: false,
         }
     }
@@ -261,17 +304,37 @@ impl State {
         decision
     }
 
-    fn start_countdown(&mut self) {
-        self.countdown_until = Some(Instant::now() + SHUTDOWN_COUNTDOWN);
+    /// Whether a countdown already does what a new request wants. A second suspend
+    /// would come just after the next wake.
+    fn is_shutting_down(&self, ignore_locks: bool) -> bool {
+        self.countdown.as_ref().is_some_and(|countdown| {
+            Instant::now() < countdown.until && (countdown.ignore_locks || !ignore_locks)
+        })
+    }
+
+    fn shut_down(&mut self, ignore_locks: bool, power: impl FnOnce(bool)) {
+        self.countdown = Some(Countdown {
+            until: Instant::now() + SHUTDOWN_COUNTDOWN,
+            ignore_locks,
+        });
+        power(ignore_locks);
     }
 
     fn hold(&mut self, new: NewHold) -> Result<u64, Error> {
         let now = Instant::now();
-        if self.countdown_until.is_some_and(|end| now < end) {
+        if self.is_shutting_down(false) {
             return Err(Error::Conflict(
                 KeepAwakeErrorCode::ShuttingDown,
                 "This computer is shutting down",
             ));
+        }
+        if self.holds.len() >= MAX_HOLDS {
+            self.holds.retain(|_, hold| hold.is_active(now));
+        }
+        if self.holds.len() >= MAX_HOLDS {
+            return Err(Error::Invalid(format!(
+                "This computer already has {MAX_HOLDS} holds. End one first"
+            )));
         }
         let owner = match new.pid {
             Some(pid) => {
@@ -283,7 +346,7 @@ impl State {
         self.holds.insert(
             self.last_hold_id,
             ActiveHold {
-                reason: new.reason,
+                reason: short(new.reason),
                 source: new.source,
                 owner,
                 expires: new.ttl_secs.map(|ttl| now + Duration::from_secs(ttl)),
@@ -329,6 +392,105 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    fn guard(
+        rules: &str,
+        read_locks: impl Fn() -> Option<anyhow::Result<Vec<String>>> + Send + Sync + 'static,
+    ) -> KeepAwake {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keep-awake.toml");
+        std::fs::write(&path, rules).unwrap();
+        KeepAwake::with_lock_reader(path, Arc::new(read_locks))
+    }
+
+    #[tokio::test]
+    async fn system_locks_reach_the_decision() {
+        let active = Arc::new(Mutex::new(vec!["dnf (Upgrade)".to_owned()]));
+        let reader = || {
+            let active = active.clone();
+            move || Some(Ok(active.lock().unwrap().clone()))
+        };
+
+        let respects = guard("", reader());
+        let refusal = respects.request_shutdown(|_| ()).await.unwrap_err();
+        assert_eq!(refusal.state, AwakeState::Busy);
+        assert_eq!(refusal.reasons, ["system lock: dnf (Upgrade)"]);
+        assert_eq!(respects.view().await.system_locks, ["dnf (Upgrade)"]);
+
+        let ignores = guard("respect_system_locks = false", reader());
+        assert!(ignores.request_shutdown(|_| ()).await.is_ok());
+        assert!(ignores.view().await.system_locks.is_empty());
+
+        active.lock().unwrap().clear();
+        let refusal = respects.request_shutdown(|_| ()).await.unwrap_err();
+        assert_eq!(refusal.state, AwakeState::Grace);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn force_takes_over_a_countdown_that_respects_locks() {
+        let guard = guard("", || None);
+        let (calls, called) = mpsc::channel();
+        let power = || {
+            let calls = calls.clone();
+            move |ignore_locks| calls.send(ignore_locks).unwrap()
+        };
+        let called = || called.try_iter().collect::<Vec<_>>();
+
+        guard.request_shutdown(power()).await.unwrap();
+        assert_eq!(called(), [false]);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        guard.request_shutdown(power()).await.unwrap();
+        assert!(called().is_empty());
+        guard.force_shutdown(power()).await;
+        assert_eq!(called(), [true]);
+
+        // The wait before the suspend began again, so holds stay refused.
+        tokio::time::advance(Duration::from_secs(9)).await;
+        guard.force_shutdown(power()).await;
+        guard.request_shutdown(power()).await.unwrap();
+        assert!(called().is_empty());
+        let hold = NewHold {
+            ttl_secs: Some(60),
+            ..Default::default()
+        };
+        assert!(guard.hold(hold.clone()).await.is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(guard.hold(hold).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_sample_does_not_stop_the_next_ones() {
+        let samples = Arc::new(AtomicUsize::new(0));
+        let count = samples.clone();
+        let _guard = guard("", move || {
+            assert_ne!(count.fetch_add(1, Ordering::Relaxed), 0, "first sample");
+            None
+        });
+        tokio::time::sleep(SAMPLE_INTERVAL * 5 / 2).await;
+        assert_eq!(samples.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn holds_that_ended_make_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::new(RulesFile::load(dir.path().join("keep-awake.toml")));
+        let mut hold = |ttl| {
+            state.hold(NewHold {
+                ttl_secs: Some(ttl),
+                ..Default::default()
+            })
+        };
+        hold(5).unwrap();
+        for _ in 1..100 {
+            hold(60).unwrap();
+        }
+        assert!(matches!(hold(60), Err(Error::Invalid(_))));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(hold(60).is_ok());
+        assert!(hold(60).is_err());
+    }
 
     #[tokio::test]
     async fn reused_pid_does_not_keep_the_hold() {

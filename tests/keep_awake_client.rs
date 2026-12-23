@@ -310,6 +310,97 @@ async fn force_ignores_work_and_system_locks() {
     assert_eq!(client.power(), [PowerRequest { ignore_locks: true }]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn one_countdown_calls_the_power_action_once() {
+    let client = Client::new("");
+    let accepted = [client.turn_off().await, client.turn_off().await];
+    tokio::time::advance(Duration::from_secs(9)).await;
+    for reply in accepted
+        .into_iter()
+        .chain([client.turn_off().await, client.force().await])
+    {
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.text(), "Shutting down this machine");
+    }
+    assert_eq!(client.power().len(), 1);
+
+    // The machine stayed on, so a later request counts again.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(client.turn_off().await.status, StatusCode::OK);
+    assert_eq!(client.power().len(), 2);
+}
+
+#[tokio::test]
+async fn an_accepted_shutdown_continues_when_the_caller_leaves() {
+    let (automatic, forced) = (Client::new(""), Client::new(""));
+    // The first poll starts the work, then the request is dropped.
+    let _ = tokio::time::timeout(Duration::ZERO, automatic.turn_off()).await;
+    let _ = tokio::time::timeout(Duration::ZERO, forced.force()).await;
+    for client in [automatic, forced] {
+        for _ in 0..200 {
+            if client.power().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        assert_eq!(client.power().len(), 1);
+    }
+}
+
+/// The time between the samples is not real, but the writes are.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_disk_rule_follows_the_samples() {
+    use std::io::{Read, Write};
+    // The system folder for temporary files can be in memory, which is not disk use.
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = dir.path().join("data");
+    let mut writer = Command::new("sh")
+        .args([
+            "-c",
+            r#"while read -r _; do printf %3000000d 0 > "$0"; echo; done"#,
+        ])
+        .arg(&data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let client = Client::new(&format!(
+        "grace_minutes = 1\n[[process]]\nname = \"sh\"\nargs_contains = \"{}\"\nmin_io_kbps = 50",
+        data.display()
+    ));
+    let sleep = |secs| tokio::time::sleep(Duration::from_secs_f32(secs));
+
+    let busy = Client::refusal(&client.turn_off().await, AwakeState::Busy);
+    assert_eq!(
+        busy.reasons,
+        ["process sh running, disk use not measured yet"]
+    );
+    sleep(1.0).await;
+    let mut stdin = writer.stdin.take().unwrap();
+    stdin.write_all(b"\n").unwrap();
+    let mut stdout = writer.stdout.take().unwrap();
+    stdout.read_exact(&mut [0]).unwrap();
+
+    // The second sample: 3 MB in 15 s.
+    sleep(15.5).await;
+    Client::refusal(&client.turn_off().await, AwakeState::Busy);
+    let rule = client.view().await.rule_status.remove(0);
+    let io_kbps = rule.io_kbps.unwrap();
+    assert!((200..260).contains(&io_kbps), "{io_kbps} KB/s");
+
+    // The third sample sees no writes, and its time starts the final wait.
+    sleep(15.0).await;
+    let grace = Client::refusal(&client.turn_off().await, AwakeState::Grace);
+    assert_eq!(grace.retry_after_secs, 59);
+    sleep(59.0).await;
+    let rule = client.view().await.rule_status.remove(0);
+    assert!(rule.running && !rule.active);
+    assert_eq!(client.turn_off().await.status, StatusCode::OK);
+
+    drop(stdin);
+    writer.wait().unwrap();
+}
+
 // Holds
 
 #[tokio::test(start_paused = true)]
@@ -336,6 +427,8 @@ async fn ttl_hold_expires() {
 #[tokio::test(start_paused = true)]
 async fn a_short_hold_that_nobody_saw_still_starts_the_final_wait() {
     let client = Client::new("");
+    // The first sample ends before the hold starts, and the next one is 15 s later.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     client.hold(json!({"reason": "short", "ttl_secs": 1})).await;
     tokio::time::advance(Duration::from_secs(2)).await;
     Client::refusal(&client.turn_off().await, AwakeState::Grace);
@@ -422,6 +515,34 @@ async fn extreme_ttl_is_400() {
     for ttl in [1, MAX_HOLD_SECS] {
         client.hold(json!({"reason": "x", "ttl_secs": ttl})).await;
     }
+}
+
+#[tokio::test]
+async fn too_many_holds_are_400() {
+    let client = Client::new("");
+    for _ in 0..100 {
+        let reason = "\u{1}".repeat(500);
+        client.hold(json!({"reason": reason, "ttl_secs": 60})).await;
+    }
+    let extra = Some(json!({"reason": "x", "ttl_secs": 60}));
+    client
+        .local("POST", "/holds", extra)
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, None);
+    assert_eq!(client.view().await.holds.len(), 100);
+    // The proxy reads no more than this of a refusal.
+    assert!(client.turn_off().await.body.len() < 64 * 1024);
+}
+
+#[tokio::test]
+async fn a_long_reason_is_cut_and_the_work_stays_protected() {
+    let client = Client::new("");
+    for reason in ["é".repeat(100), "é".repeat(101)] {
+        client.hold(json!({"reason": reason, "ttl_secs": 60})).await;
+    }
+    let holds = client.view().await.holds;
+    assert_eq!(holds[0].reason, "é".repeat(100));
+    assert_eq!(holds[1].reason, "é".repeat(100) + "…");
 }
 
 #[tokio::test]
@@ -944,6 +1065,19 @@ async fn the_local_page_cannot_be_framed() {
     for path in ["/missing.js", "/../Cargo.toml", "/other"] {
         let missing = client.local("GET", path, None).await;
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    }
+}
+
+/// The proxy reads an empty 404 as a client that is too old for a route.
+#[tokio::test]
+async fn unknown_routes_are_an_empty_404() {
+    let client = Client::new("");
+    for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+        for request in [lan(method, "/new-route"), local(method, "/holds/1/extra")] {
+            let reply = client.send(request.body(Body::empty()).unwrap()).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{method}");
+            assert_eq!(reply.text(), "");
+        }
     }
 }
 

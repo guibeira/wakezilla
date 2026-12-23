@@ -78,7 +78,8 @@ fn needs_attention(message: &'static str) -> Error {
 fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        // The rules can be on a disk that is not there yet, so a broken link is an error.
+        Err(error) if error.kind() == ErrorKind::NotFound && !path.is_symlink() => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -95,6 +96,11 @@ fn revision(bytes: &[u8]) -> String {
 }
 
 fn replace(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    // The owner can keep the real file in another place.
+    let path = &match path.canonicalize() {
+        Err(error) if error.kind() == ErrorKind::NotFound => path.to_owned(),
+        real => real?,
+    };
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -159,6 +165,40 @@ mod tests {
         }
         let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().collect();
         assert_eq!(left.len(), 1, "no temporary file stays");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_keeps_a_link_and_changes_the_real_file() {
+        let (dir, owner) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (link, real) = (
+            dir.path().join("keep-awake.toml"),
+            owner.path().join("my-rules.toml"),
+        );
+        std::fs::write(&real, "grace_minutes = 3").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let mut file = RulesFile::load(link.clone());
+        assert_eq!(file.rules.grace_minutes, 3);
+        save(&mut file, with_rule("one")).unwrap();
+        save(&mut file, with_rule("two")).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(RulesFile::load(real).rules, with_rule("two"));
+        for dir in [&dir, &owner] {
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_missing_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("keep-awake.toml");
+        std::os::unix::fs::symlink(dir.path().join("missing.toml"), &link).unwrap();
+        let mut file = RulesFile::load(link.clone());
+        assert!(file.error.is_some());
+        assert!(save(&mut file, with_rule("one")).is_err());
+        assert!(link.is_symlink());
     }
 
     #[test]
