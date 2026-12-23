@@ -89,7 +89,7 @@ async fn turn_off_machine(
         }
     }
 
-    system::shutdown_machine();
+    system::shutdown_machine(false);
     (StatusCode::OK, "Shutting down this machine".to_string())
 }
 
