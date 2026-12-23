@@ -14,7 +14,7 @@ mod cli;
 mod tui;
 
 use wakezilla::{
-    access_log, client_server, config, proxy_server, service, setup, tray, update, wol,
+    access_log, client_server, config, hold, proxy_server, service, setup, tray, update, wol,
 };
 
 use cli::{handle_send_command, should_check_for_updates, Cli, Commands};
@@ -42,6 +42,7 @@ async fn main() -> Result<()> {
         Commands::Tray(_) => {
             tray::run()?;
         }
+        Commands::Hold(args) => std::process::exit(hold::run(args).await?),
         Commands::Send(args) => {
             let config = config::Config::load();
             log_config(&config);

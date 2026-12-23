@@ -19,8 +19,10 @@ use std::sync::{
 };
 use std::time::Duration;
 use wakezilla::{
+    config,
+    local_client::settings_url,
     service::{self, Mode},
-    tray::{control_client, ClientSettings, ServiceControl},
+    tray::{control_client, keep_awake, ClientSettings, ServiceControl},
 };
 
 const BG: u32 = 0x1c292b;
@@ -50,7 +52,7 @@ pub fn run(show_logs: bool, from_tray: bool) -> anyhow::Result<()> {
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::centered(None, size(px(864.), px(690.)), cx)),
-                window_min_size: Some(size(px(640.), px(490.))),
+                window_min_size: Some(size(px(640.), px(570.))),
                 ..Default::default()
             };
             let (window, view) = match gpui_kit::open_window(options, cx, |window, cx| {
@@ -107,6 +109,8 @@ struct Snapshot {
     ip: Option<String>,
     settings: Option<ClientSettings>,
     startup: Option<bool>,
+    /// State line of the menu, when the client service answers.
+    keep_awake: Option<String>,
 }
 
 impl Snapshot {
@@ -130,6 +134,9 @@ impl Snapshot {
             startup: installed
                 .then(|| service::automatic_startup(Mode::Client).ok())
                 .flatten(),
+            keep_awake: keep_awake::call(|client| async move { client.view().await })
+                .ok()
+                .map(|view| keep_awake::menu(Some(&view)).state),
         }
     }
 }
@@ -341,6 +348,17 @@ impl ClientWindow {
                     buttons.child(self.action("start", "Start client", ServiceControl::Start, cx));
             }
         }
+        let keep_awake = s.and_then(|s| s.keep_awake.clone());
+        let keep_awake_settings = Button::new("keep-awake-settings")
+            .label("Keep awake settings...")
+            .outline()
+            .disabled(keep_awake.is_none())
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Err(error) = open::that(settings_url(config::local_client_port())) {
+                    this.message = Some(format!("Could not open the settings: {error}"));
+                    cx.notify();
+                }
+            }));
         let copy = Button::new("copy-ip")
             .label(if self.copied { "Copied" } else { "Copy IP" })
             .outline()
@@ -471,6 +489,17 @@ impl ClientWindow {
                                     }
                                 }),
                             ))),
+                    )
+                    .child(rule())
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_4()
+                            .child(div().min_w_0().child(field(
+                                "Keep awake",
+                                keep_awake.unwrap_or_else(|| "Not available".into()),
+                            )))
+                            .child(keep_awake_settings),
                     ),
             )
             .when(
