@@ -114,7 +114,12 @@ pub async fn run(args: HoldArgs) -> Result<i32> {
     Ok(0)
 }
 
+/// The program name only. A wrong quote can put arguments or a password in it.
 fn program_name(program: &OsStr) -> String {
+    let text = program.to_string_lossy();
+    if text.contains('=') || (text.contains(char::is_whitespace) && !Path::new(program).is_file()) {
+        return "Command".into();
+    }
     Path::new(program)
         .file_name()
         .unwrap_or(program)
@@ -159,8 +164,30 @@ fn print_holds(holds: &[Hold]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_duration, HoldArgs};
+    use super::{parse_duration, program_name, HoldArgs};
     use clap::Parser;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_wrongly_quoted_command_gives_no_arguments_away() {
+        let name = |program: &str| program_name(OsStr::new(program));
+        assert_eq!(name("/usr/bin/rsync"), "rsync");
+        for quoted in [
+            "mysqldump -psecret db",
+            "mysqldump -p/var/secret",
+            "PGPASSWORD=secret",
+            "PGPASSWORD=secret pg_dump",
+            "TOKEN=/run/secret",
+            "sh\t-csecret",
+        ] {
+            assert_eq!(name(quoted), "Command", "{quoted:?}");
+        }
+        // A real file with a space in its path keeps its name.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("My Backup");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(program_name(file.as_os_str()), "My Backup");
+    }
 
     #[test]
     fn durations_use_hours_and_minutes() {
