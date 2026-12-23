@@ -1,17 +1,15 @@
-"""A fake Wakezilla client that follows the keep-awake contract, and a stand-in for the proxy relay."""
+"""A fake Wakezilla client that follows the keep-awake contract."""
 
 import base64
 import hashlib
 import hmac
-import http.client
 import http.server
 import json
 import re
-import secrets
 import threading
 import time
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 MAX_CLOCK_SKEW = 60
 MAX_GRACE_MINUTES = 24 * 60
@@ -284,54 +282,3 @@ def serve_client(client, assets=None):
     server.daemon_threads = True
     threading.Thread(target=lambda: server.serve_forever(poll_interval=0.05), daemon=True).start()
     return server
-
-
-def relay(method, path, body, machines_path):
-    """Do the work of the proxy's keep-awake routes. Return None for every other route."""
-    match = re.fullmatch(r"/api/machines/([^/]+)/(remote-turn-off|keep-awake|processes|holds(?:/[^/]+)?)", path)
-    if not match:
-        return None
-    mac, action = unquote(match[1]), match[2]
-    machine = next((m for m in json.loads(Path(machines_path).read_text()) if m["mac"] == mac), None)
-    if machine is None:
-        return 404, error(f"Machine {mac} not found")
-
-    def send(version, client_path, payload=b""):
-        timestamp, nonce = str(int(time.time())), encode(secrets.token_bytes(16))
-        headers = {"Content-Type": "application/json"} if payload else {}
-        if machine.get("shutdown_auth_key"):
-            headers |= {"x-wakezilla-timestamp": timestamp, "x-wakezilla-nonce": nonce,
-                        "x-wakezilla-signature": sign(machine["shutdown_auth_key"], version, method, client_path, timestamp, nonce, payload)}
-        connection = http.client.HTTPConnection(machine["ip"], machine["turn_off_port"], timeout=5)
-        try:
-            connection.request(method, client_path, payload or None, headers)
-            response = connection.getresponse()
-            data = response.read()
-            is_json = response.headers.get("Content-Type", "").startswith("application/json")
-            return response.status, json.loads(data) if is_json else None
-        finally:
-            connection.close()
-
-    try:
-        if action == "remote-turn-off":
-            force = bool(body) and json.loads(body).get("force", False)
-            if not force:
-                status, reply = send("v1", "/machines/turn-off")
-                if status == 409 and reply["state"] == "busy":
-                    return 409, {"message": f"{machine['name']} is still working", "state": "busy", "reasons": reply["reasons"]}
-                force = status == 409
-            if force:
-                status, reply = send("v1", "/machines/turn-off/force")
-            if status == 200:
-                return 200, error(f"Sent turn-off request to {mac}")
-            return 502, error(f"Failed to send turn-off request: {status}")
-        if not (machine.get("shutdown_auth_key") and machine.get("turn_off_port") and machine.get("can_be_turned_off")):
-            return 403, error("Set up the client of this machine first.", "key_missing")
-        status, reply = send("v2", f"/{action}", body or b"")
-    except (OSError, http.client.HTTPException):
-        return 502, error("The machine did not answer.", "unreachable")
-    if status == 404 and reply is None:
-        return 501, error("The client on this machine is too old.", "outdated_client")
-    if status == 401:
-        return 502, error("The client refused the key. Check the key and the clock.", "key_rejected")
-    return status, reply

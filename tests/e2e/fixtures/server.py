@@ -20,8 +20,6 @@ import urllib.request
 
 import keep_awake
 
-# Turn this off when the real proxy has the keep-awake routes.
-FAKE_KEEP_AWAKE_PROXY = os.environ.get("WAKEZILLA_E2E_FAKE_KEEP_AWAKE_PROXY", "1") == "1"
 LONG_DESCRIPTION = ("Metrics & logs for your home. " + "Track service health, network traffic, and resource use across all your machines. " * 8).strip()
 
 
@@ -197,8 +195,6 @@ def main():
         def proxy(self):
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length else None
-            if FAKE_KEEP_AWAKE_PROXY and self.fake_keep_awake_proxy(body):
-                return
             request = urllib.request.Request(f"http://127.0.0.1:{backend_port}{self.path}", data=body, method=self.command,
                                              headers={"Content-Type": self.headers.get("Content-Type", "application/json")})
             try:
@@ -216,20 +212,6 @@ def main():
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
-
-        def fake_keep_awake_proxy(self, body):
-            reply = keep_awake.relay(self.command, self.path, body, machines_path)
-            if reply is None:
-                return False
-            status, value = reply
-            data = b"" if value is None else json.dumps(value).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            if status != 204:
-                self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            return True
 
         do_POST = proxy
         do_PUT = proxy

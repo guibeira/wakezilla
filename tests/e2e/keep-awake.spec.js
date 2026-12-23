@@ -259,7 +259,8 @@ test('explains an outdated client, a rejected key and a missing key', async ({ p
   await expect(page.getByRole('heading', { name: 'Ubuntu refused the key', exact: true })).toBeVisible();
   await expect(page.locator('.keep-awake')).toContainText('clock');
   await control(page, app, { key: null, clock_offset: 600 });
-  await waitForRefresh(page, app);
+  // The proxy checks the key of a local machine first, so the client does not see this refresh.
+  await (await page.waitForRequest(request => /\/api\/.*\/keep-awake$/.test(request.url()))).response();
   await expect(page.getByRole('heading', { name: 'Ubuntu refused the key', exact: true })).toBeVisible();
   await control(page, app, { clock_offset: 0 });
   await expect(page.getByRole('heading', { name: 'Processes', exact: true })).toBeVisible();
