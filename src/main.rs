@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
             if let Err(e) = client_server::start(
                 config.server.client_port,
                 config.security.client_shutdown_key.clone(),
+                config.storage.keep_awake_path(),
             )
             .await
             {

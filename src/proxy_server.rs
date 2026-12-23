@@ -103,7 +103,7 @@ fn not_found() -> Response<Body> {
         .unwrap()
 }
 
-fn asset_response(path: &str) -> Response<Body> {
+pub(crate) fn asset_response(path: &str) -> Response<Body> {
     let trimmed = path.trim_start_matches('/');
     let target = if trimmed.is_empty() {
         "index.html"
