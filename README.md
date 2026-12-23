@@ -99,6 +99,7 @@ Known limits:
 - Program names and reasons cross the network over HTTP without encryption.
 - Another reverse proxy on the machine can expose the local settings page.
 - Any user on the machine can change the rules and holds.
+- When `keep-awake.toml` is a link, the screens show the rules but do not save them.
 - Run `wakezilla hold` on the host, not in a container.
 - On Windows, name batch files in full, such as `npm.cmd`.
 - A timed hold does not count down while the machine is suspended.

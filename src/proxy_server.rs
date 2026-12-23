@@ -406,6 +406,8 @@ async fn verify_shutdown_setup(
                     "Failed to persist shutdown setup",
                 ));
             }
+            // Requests with the old key failed, and that can have ended the retries.
+            state.turn_off_limiter.update_last_request(&mac);
             Ok(Json(setup))
         }
         forward::ClientVerification::KeyMismatch => {
@@ -1027,7 +1029,7 @@ async fn api_wake_machine(
     State(state): State<AppState>,
     Path(mac): Path<String>,
 ) -> impl IntoResponse {
-    state.turn_off_limiter.cancel_retries(&mac);
+    state.turn_off_limiter.restart_chain(&mac);
     let (status, message) = execute_wake(&state, &mac).await;
     (
         status,
@@ -1077,6 +1079,16 @@ mod tests {
                 std::env::remove_var(self.key);
             }
         }
+    }
+
+    /// A client that cannot turn this computer off.
+    fn client_without_power(key: String) -> Router {
+        let dir = tempdir().unwrap();
+        crate::client_server::build_router_with(crate::client_server::ClientOptions {
+            shutdown_key: Some(key),
+            rules_path: dir.path().join("keep-awake.toml"),
+            power: Arc::new(|_| {}),
+        })
     }
 
     fn state_with_machines(machines: Vec<Machine>) -> AppState {
@@ -1363,12 +1375,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                crate::client_server::build_router(Some(key_for_server)),
-            )
-            .await
-            .unwrap();
+            axum::serve(listener, client_without_power(key_for_server))
+                .await
+                .unwrap();
         });
 
         let mut machine = sample_machine();
@@ -1450,12 +1459,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                crate::client_server::build_router(Some(key_for_server)),
-            )
-            .await
-            .unwrap();
+            axum::serve(listener, client_without_power(key_for_server))
+                .await
+                .unwrap();
         });
 
         let mut machine = sample_machine();

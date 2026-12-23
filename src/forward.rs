@@ -226,8 +226,21 @@ impl TurnOffLimiter {
         }
     }
 
-    /// Stop asking a machine that the user just turned off or woke. Without this, an old
-    /// retry could turn it off again. A window that still runs is not changed.
+    /// Start a new window when the user wakes a machine that refused to turn off. An old retry
+    /// could turn it off too early, but without any retry it could stay on for ever.
+    pub fn restart_chain(&self, mac: &str) {
+        let mut machines = self.machines.lock().unwrap();
+        if let Some(config) = machines
+            .get_mut(mac)
+            .filter(|config| config.failures.is_some())
+        {
+            config.last_request = Instant::now();
+            config.restart_window();
+        }
+    }
+
+    /// Stop asking a machine that the user just turned off. Without this, an old retry could
+    /// turn it off again. A window that still runs is not changed.
     pub fn cancel_retries(&self, mac: &str) {
         let mut machines = self.machines.lock().unwrap();
         // No next attempt means that the answer to a request can still arrive.
@@ -827,12 +840,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn waking_the_machine_ends_the_chain() {
-        let mut simulation = Simulation::new([refused(600)]);
-        simulation.run_until(100);
+    async fn waking_the_machine_during_a_chain_starts_a_new_window() {
+        let mut simulation = Simulation::started_ago(200, [refused(600), accepted()]);
+        simulation.run_until(200);
+        simulation.post(monitored_machine(1), "wake").await;
+        simulation.run_until(5_000);
+        let asked_at = simulation.asked_at;
+        assert!(matches!(asked_at[..], [60, 260..=270]), "{asked_at:?}");
+    }
+
+    #[tokio::test]
+    async fn waking_a_machine_after_its_shutdown_starts_no_window() {
+        let mut simulation = Simulation::started_ago(200, [accepted()]);
+        simulation.run_until(200);
         simulation.post(monitored_machine(1), "wake").await;
         simulation.run_until(5_000);
         assert_eq!(simulation.asked_at, [60]);
+    }
+
+    #[tokio::test]
+    async fn a_wake_during_the_first_request_keeps_its_answer() {
+        let mut simulation = Simulation::new([accepted()]);
+        simulation.elapsed = 60;
+        let first = simulation.limiter.take_due(simulation.now());
+        simulation.post(monitored_machine(1), "wake").await;
+        simulation
+            .limiter
+            .settle(&first[0], refused(600), simulation.now());
+        simulation.run_until(5_000);
+        assert_eq!(simulation.asked_at, [660]);
     }
 
     #[tokio::test]
@@ -954,6 +990,23 @@ mod tests {
         simulation.elapsed = 61;
         let due = simulation.limiter.take_due(simulation.now());
         assert_eq!(due[0].key, rotated.shutdown_auth_key);
+    }
+
+    #[tokio::test]
+    async fn a_verified_key_starts_a_new_window() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut machine = monitored_machine(1);
+        machine.turn_off_port = Some(listener.local_addr().unwrap().port());
+        machine.shutdown_auth_key = Some(crate::shutdown_auth::generate_key());
+        let client = axum::Router::new().fallback(|| async { "ok" });
+        tokio::spawn(async move { axum::serve(listener, client).await });
+
+        let mut simulation = Simulation::started_ago(200, [unreachable(), accepted()]);
+        simulation.run_until(200);
+        simulation.post(machine, "shutdown-setup/verify").await;
+        simulation.run_until(5_000);
+        let asked_at = simulation.asked_at;
+        assert!(matches!(asked_at[..], [60, 260..=270]), "{asked_at:?}");
     }
 
     #[test]
