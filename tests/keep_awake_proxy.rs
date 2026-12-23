@@ -586,7 +586,6 @@ async fn a_service_on_the_local_client_cannot_be_saved() {
     assert!(state.machines.read().await[0].port_forwards.is_empty());
 }
 
-/// Saves nothing. It also checks that a scan result cannot become such a forward.
 #[tokio::test]
 async fn a_scanned_service_on_the_local_client_cannot_be_imported() {
     let dir = TempDir::new().unwrap();

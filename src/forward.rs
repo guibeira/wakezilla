@@ -218,6 +218,14 @@ impl TurnOffLimiter {
         }
     }
 
+    /// Sign the next automatic requests with a new key.
+    pub fn set_key(&self, mac: &str, key: Option<String>) {
+        let mut machines = self.machines.lock().unwrap();
+        if let Some(config) = machines.get_mut(mac) {
+            config.shutdown_auth_key = key;
+        }
+    }
+
     /// Stop asking a machine that the user just turned off or woke. Without this, an old
     /// retry could turn it off again. A window that still runs is not changed.
     pub fn cancel_retries(&self, mac: &str) {
@@ -930,6 +938,22 @@ mod tests {
         simulation.limiter.cancel_retries(MONITORED_MAC);
         simulation.run_until(5_000);
         assert_eq!(simulation.asked_at, [60]);
+    }
+
+    #[tokio::test]
+    async fn a_rotated_key_signs_the_next_automatic_request() {
+        let mut machine = monitored_machine(1);
+        machine.shutdown_auth_key = Some(crate::shutdown_auth::generate_key());
+        let mut simulation = Simulation::new([]);
+        simulation.limiter.initialize_machine(&machine, 9);
+        let rotated = simulation
+            .post(machine.clone(), "shutdown-setup/rotate")
+            .await;
+        assert_ne!(rotated.shutdown_auth_key, machine.shutdown_auth_key);
+
+        simulation.elapsed = 61;
+        let due = simulation.limiter.take_due(simulation.now());
+        assert_eq!(due[0].key, rotated.shutdown_auth_key);
     }
 
     #[test]

@@ -451,6 +451,9 @@ async fn rotate_shutdown_key(
             "Failed to persist shutdown setup",
         ));
     }
+    state
+        .turn_off_limiter
+        .set_key(&mac, machines[index].shutdown_auth_key.clone());
     Ok(Json(setup))
 }
 
