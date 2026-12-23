@@ -28,6 +28,11 @@ pub fn get_local_mac_addresses() -> Vec<String> {
 
 #[allow(dead_code)]
 pub fn shutdown_machine() {
+    // Lets development and end-to-end runs use the real binary without risk.
+    if cfg!(debug_assertions) && std::env::var_os("WAKEZILLA_DISABLE_POWER").is_some() {
+        tracing::warn!("Power action skipped because WAKEZILLA_DISABLE_POWER is set");
+        return;
+    }
     tracing::warn!("SHUTTING DOWN THE MACHINE IN 5 SECONDS!");
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(5));

@@ -10,29 +10,13 @@ use tracing::{error, info, instrument};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::{format::Writer, time::FormatTime};
 
-mod access_log;
-mod api_models;
 mod cli;
-mod client_server;
-mod config;
-mod dashboard_api;
-mod forward;
-mod proxy_server;
-mod scanner;
-use wakezilla::service;
-mod service_discovery;
-mod setup;
-mod shutdown_auth;
-use wakezilla::system;
-#[cfg(test)]
-mod test_support;
-use wakezilla::tray;
 mod tui;
-mod update;
-mod web;
-mod wol;
 
-pub use api_models::*;
+use wakezilla::{
+    access_log, client_server, config, proxy_server, service, setup, tray, update, wol,
+};
+
 use cli::{handle_send_command, should_check_for_updates, Cli, Commands};
 
 #[tokio::main]

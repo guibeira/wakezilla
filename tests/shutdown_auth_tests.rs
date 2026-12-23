@@ -84,3 +84,48 @@ fn headers_are_plain_serializable_values() {
     };
     assert_eq!(headers.timestamp, "1700000000");
 }
+
+#[test]
+fn body_signature_accepts_only_the_signed_method_path_and_body() {
+    use wakezilla::shutdown_auth::{sign_request_with_body, unix_timestamp};
+    let key = generate_key();
+    let now = unix_timestamp();
+    let signed = sign_request_with_body(&key, "PUT", "/keep-awake", b"{}").unwrap();
+    let mut guard = ReplayGuard::default();
+
+    for (method, path, body) in [
+        ("PUT", "/keep-awake", &b"{\"a\":1}"[..]),
+        ("PUT", "/holds", b"{}"),
+        ("POST", "/keep-awake", b"{}"),
+    ] {
+        assert_eq!(
+            guard.verify_with_body(&key, method, path, body, &signed, now),
+            Err(VerifyError::InvalidSignature)
+        );
+    }
+    assert!(guard
+        .verify_with_body(&key, "PUT", "/keep-awake", b"{}", &signed, now)
+        .is_ok());
+    assert_eq!(
+        guard.verify_with_body(&key, "PUT", "/keep-awake", b"{}", &signed, now),
+        Err(VerifyError::Replay)
+    );
+}
+
+#[test]
+fn the_two_signature_versions_are_not_interchangeable() {
+    use wakezilla::shutdown_auth::{sign_request, sign_request_with_body, unix_timestamp};
+    let key = generate_key();
+    let now = unix_timestamp();
+    let old = sign_request(&key, "GET", "/keep-awake").unwrap();
+    let new = sign_request_with_body(&key, "GET", "/keep-awake", b"").unwrap();
+    let mut guard = ReplayGuard::default();
+    assert_eq!(
+        guard.verify_with_body(&key, "GET", "/keep-awake", b"", &old, now),
+        Err(VerifyError::InvalidSignature)
+    );
+    assert_eq!(
+        guard.verify(&key, "GET", "/keep-awake", &new, now),
+        Err(VerifyError::InvalidSignature)
+    );
+}

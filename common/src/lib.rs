@@ -4,6 +4,8 @@ pub mod discovery;
 pub use discovery::*;
 pub mod onboarding;
 pub use onboarding::*;
+pub mod keep_awake;
+pub use keep_awake::*;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
