@@ -585,3 +585,98 @@ async fn a_service_on_the_local_client_cannot_be_saved() {
     assert!(body["error"].as_str().unwrap().contains("Wakezilla client"));
     assert!(state.machines.read().await[0].port_forwards.is_empty());
 }
+
+/// Saves nothing. It also checks that a scan result cannot become such a forward.
+#[tokio::test]
+async fn a_scanned_service_on_the_local_client_cannot_be_imported() {
+    let dir = TempDir::new().unwrap();
+    let client = FakeClient::start(&[(200, Value::Null)]).await;
+    let mut state = state(client.machine());
+    let config = Arc::make_mut(&mut state.config);
+    config.server.client_port = client.port;
+    config.storage.machines_db_path = dir
+        .path()
+        .join("machines.json")
+        .to_string_lossy()
+        .into_owned();
+
+    let scan = json!({"mode": "custom", "ports": client.port.to_string()}).to_string();
+    let (status, started) = call(state.clone(), "POST", "service-scans", &scan).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let id = started["id"].as_str().unwrap();
+    let scan = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let scan = state.service_scans.get(id).unwrap();
+            if !scan.state.is_active() {
+                break scan;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let selection = json!({"services": [
+        {"result_id": scan.results[0].id, "name": "Page", "local_port": 45_125}
+    ]});
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/service-scans/{id}/import"))
+        .header("content-type", "application/json")
+        .body(Body::from(selection.to_string()))
+        .unwrap();
+    let (status, body) = send(state.clone(), request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("Wakezilla client"));
+    assert!(state.machines.read().await[0].port_forwards.is_empty());
+}
+
+#[tokio::test]
+async fn an_answer_larger_than_1_mib_is_not_relayed() {
+    const LIMIT: usize = 1024 * 1024;
+    let text = |size: usize| json!("x".repeat(size - 2));
+
+    let client = FakeClient::start(&[(200, text(LIMIT))]).await;
+    let answer = call(state(client.machine()), "GET", "processes", "").await;
+    assert!(answer == (StatusCode::OK, text(LIMIT)));
+
+    let client = FakeClient::start(&[(200, text(LIMIT + 1))]).await;
+    let (status, body) = call(state(client.machine()), "GET", "processes", "").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body["message"].is_string());
+}
+
+async fn start_client(app: Router) -> Value {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    machine(port, &generate_key())
+}
+
+/// A page from a hostile client would run with the origin of the dashboard.
+#[tokio::test]
+async fn a_client_cannot_make_the_browser_show_a_page() {
+    let hostile = Router::new().fallback(|| async { axum::response::Html("<script></script>") });
+    let state = state(start_client(hostile).await);
+    for mac in [MAC, "02:00:00:00:00:99"] {
+        let request = Request::builder()
+            .uri(format!("/api/machines/{mac}/keep-awake"))
+            .body(Body::empty())
+            .unwrap();
+        let response = proxy_server::api_routes(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    }
+}
+
+#[tokio::test]
+async fn an_old_client_on_this_computer_is_outdated() {
+    let old = Router::new().route("/health", axum::routing::get(|| async { "ok" }));
+    let machine = start_client(old).await;
+    let (status, body) = call(state(machine), "GET", "keep-awake", "").await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["code"], "outdated_client");
+}

@@ -413,7 +413,7 @@ async fn verify_shutdown_setup(
             setup.status = ShutdownSetupStatus::KeyMismatch;
             Ok(Json(setup))
         }
-        forward::ClientVerification::Unreachable => {
+        forward::ClientVerification::Outdated | forward::ClientVerification::Unreachable => {
             let mut setup = shutdown_setup_for_machine(&machine);
             setup.status = ShutdownSetupStatus::Unreachable;
             Ok(Json(setup))

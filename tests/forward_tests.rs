@@ -324,3 +324,16 @@ async fn forwarder_refuses_connections_to_the_local_client() {
     }
     assert!(forward_reaches("127.0.0.1", false).await);
 }
+
+#[tokio::test]
+async fn a_refusal_larger_than_64_kib_is_an_error() {
+    let refusal = |size: usize| {
+        let empty = r#"{"state":"busy","reasons":[""],"retry_after_secs":1}"#;
+        empty.replace("\"\"", &format!("{:?}", "x".repeat(size - empty.len())))
+    };
+    for (size, readable) in [(64 * 1024, true), (64 * 1024 + 1, false)] {
+        let (port, _server) = answer_once("409 Conflict", &refusal(size)).await;
+        let result = forward::request_turn_off("127.0.0.1", port, None, false).await;
+        assert_eq!(result.is_ok(), readable, "{size} bytes");
+    }
+}

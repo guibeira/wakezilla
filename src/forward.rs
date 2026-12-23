@@ -19,6 +19,7 @@ use crate::shutdown_auth::{
     sign_request, SignedRequestHeaders, NONCE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER,
 };
 
+const REFUSAL_LIMIT: usize = 64 * 1024;
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(60);
 const MAX_FAILURES_IN_A_ROW: u32 = 10;
 
@@ -61,10 +62,25 @@ pub(crate) fn add_signature(
         .header(SIGNATURE_HEADER, signed.signature)
 }
 
+/// Read the body of an answer. A client must not fill the memory of the proxy.
+pub(crate) async fn read_body(mut answer: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await? {
+        anyhow::ensure!(
+            body.len() + chunk.len() <= limit,
+            "the answer is larger than {limit} bytes"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientVerification {
     Verified,
     KeyMismatch,
+    /// The client is older than the secure health check.
+    Outdated,
     Unreachable,
 }
 
@@ -92,6 +108,7 @@ pub async fn verify_remote_client(
         {
             ClientVerification::KeyMismatch
         }
+        Ok(response) if response.status() == StatusCode::NOT_FOUND => ClientVerification::Outdated,
         Ok(_) | Err(_) => ClientVerification::Unreachable,
     }
 }
@@ -558,10 +575,9 @@ pub async fn request_turn_off(
     let response = request.send().await?;
     let status = response.status();
     if status == StatusCode::CONFLICT {
-        let refusal = response
-            .json()
-            .await
-            .context("the client refused without a valid reason")?;
+        let body = read_body(response, REFUSAL_LIMIT).await?;
+        let refusal =
+            serde_json::from_slice(&body).context("the client refused without a valid reason")?;
         return Ok(TurnOffOutcome::Refused(refusal));
     }
     anyhow::ensure!(status.is_success(), "the client answered {status}");

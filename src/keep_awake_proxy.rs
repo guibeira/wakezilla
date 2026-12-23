@@ -1,9 +1,13 @@
 //! Relays the keep-awake routes of the dashboard to the client on each machine.
 
 use axum::{
-    body::{Body, Bytes},
+    body::Bytes,
     extract::{rejection::BytesRejection, DefaultBodyLimit, Path, State},
-    http::{header::CONTENT_TYPE, HeaderMap, Method, StatusCode},
+    http::{
+        header::{CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS},
+        HeaderMap, HeaderValue, Method, StatusCode,
+    },
+    middleware::map_response,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
@@ -15,6 +19,7 @@ use crate::shutdown_auth::sign_request_with_body;
 use crate::web::AppState;
 
 const BODY_LIMIT: usize = 64 * 1024;
+const ANSWER_LIMIT: usize = 1024 * 1024;
 
 /// Keep these routes outside the permissive CORS layer: another site must not read which
 /// programs run or change what keeps a machine on.
@@ -25,6 +30,15 @@ pub fn routes() -> Router<AppState> {
         .route("/api/machines/:mac/holds", post(create_hold))
         .route("/api/machines/:mac/holds/:id", delete(release_hold))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(map_response(as_json))
+}
+
+/// A client must not make the browser show a page with the origin of the dashboard.
+async fn as_json(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
 }
 
 struct RelayError(StatusCode, KeepAwakeError);
@@ -161,47 +175,41 @@ async fn relay(
     // The client does not check signatures from its own computer, so check the key here.
     // Without this, anybody could register 127.0.0.1 and change the rules of this computer.
     if forward::is_this_computer(machine.ip.into()) {
-        match forward::verify_remote_client(&machine.ip.to_string(), port, key).await {
-            ClientVerification::Verified => {}
-            ClientVerification::KeyMismatch => {
-                return Err(RelayError::with_code(KeepAwakeErrorCode::KeyRejected))
-            }
-            ClientVerification::Unreachable => {
-                return Err(RelayError::with_code(KeepAwakeErrorCode::Unreachable))
-            }
+        let code = match forward::verify_remote_client(&machine.ip.to_string(), port, key).await {
+            ClientVerification::Verified => None,
+            ClientVerification::KeyMismatch => Some(KeepAwakeErrorCode::KeyRejected),
+            ClientVerification::Outdated => Some(KeepAwakeErrorCode::OutdatedClient),
+            ClientVerification::Unreachable => Some(KeepAwakeErrorCode::Unreachable),
+        };
+        if let Some(code) = code {
+            return Err(RelayError::with_code(code));
         }
     }
 
     let signed = sign_request_with_body(key, method.as_str(), path, &body)
         .map_err(|_| RelayError::with_code(KeepAwakeErrorCode::KeyRejected))?;
-    let unreachable = |error: reqwest::Error| {
+    let unreachable = |error: anyhow::Error| {
         tracing::warn!("Keep-awake request to {mac} failed: {error}");
         RelayError::with_code(KeepAwakeErrorCode::Unreachable)
     };
     let request = forward::machine_http_client()
-        .map_err(unreachable)?
+        .map_err(|error| unreachable(error.into()))?
         .request(method, format!("http://{}:{port}{path}", machine.ip))
         .header(CONTENT_TYPE, "application/json")
         .body(body);
     let answer = forward::add_signature(request, signed)
         .send()
         .await
-        .map_err(unreachable)?;
+        .map_err(|error| unreachable(error.into()))?;
     let status = answer.status();
-    let content_type = answer.headers().get(CONTENT_TYPE).cloned();
-    let body = answer.bytes().await.map_err(unreachable)?;
+    let body = forward::read_body(answer, ANSWER_LIMIT)
+        .await
+        .map_err(unreachable)?;
     match status {
         StatusCode::UNAUTHORIZED => Err(RelayError::with_code(KeepAwakeErrorCode::KeyRejected)),
         StatusCode::NOT_FOUND if body.is_empty() => {
             Err(RelayError::with_code(KeepAwakeErrorCode::OutdatedClient))
         }
-        _ => {
-            let mut response = Response::new(Body::from(body));
-            *response.status_mut() = status;
-            if let Some(content_type) = content_type {
-                response.headers_mut().insert(CONTENT_TYPE, content_type);
-            }
-            Ok(response)
-        }
+        _ => Ok((status, body).into_response()),
     }
 }
