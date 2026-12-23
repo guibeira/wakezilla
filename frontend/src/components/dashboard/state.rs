@@ -1,5 +1,5 @@
 use crate::{
-    api,
+    api::{self, TurnOffError},
     models::{Machine, PortForward, ShutdownSetupStatus},
 };
 use leptos::prelude::*;
@@ -314,69 +314,92 @@ impl DashboardState {
         }
         self.saved(mac, machine, false);
     }
-    pub fn power(self, machine: Machine, wake: bool) {
+    /// `false` when another power command still runs.
+    fn begin_power(self, mac: &str, wake: bool) -> bool {
         if self
             .pending
-            .with_untracked(|pending| pending.contains_key(&machine.mac))
+            .with_untracked(|pending| pending.contains_key(mac))
         {
-            return;
+            return false;
         }
         self.pending.update(|pending| {
-            pending.insert(machine.mac.clone(), wake);
+            pending.insert(mac.to_owned(), wake);
         });
         self.status_epoch.update(|epoch| *epoch += 1);
+        true
+    }
+    fn end_power(self, mac: &str) {
+        self.pending.update(|pending| {
+            pending.remove(mac);
+        });
+    }
+    pub fn wake(self, machine: Machine) {
+        if !self.begin_power(&machine.mac, true) {
+            return;
+        }
         self.spawn(async move {
-            let result = if wake {
-                api::wake_machine(&machine.mac).await
-            } else {
-                api::turn_off_machine(&machine.mac).await
-            };
-            if let Err(error) = result {
-                self.pending.update(|pending| {
-                    pending.remove(&machine.mac);
-                });
-                self.notify(error, true);
-                return;
-            }
-            self.notify("Command sent. Waiting for the machine to respond...", false);
-            for _ in 0..20 {
-                gloo_timers::future::TimeoutFuture::new(3000).await;
-                if let Ok(online) = api::get_machine_status(&machine.mac).await
-                    && online == wake
-                {
-                    self.status_epoch.update(|epoch| *epoch += 1);
-                    self.statuses.update(|statuses| {
-                        statuses.insert(
-                            machine.mac.clone(),
-                            if online {
-                                MachineStatus::Online
-                            } else {
-                                MachineStatus::Unreachable
-                            },
-                        );
-                    });
-                    self.pending.update(|pending| {
-                        pending.remove(&machine.mac);
-                    });
-                    self.notify(
-                        if online {
-                            format!("{} is online.", machine.name)
-                        } else {
-                            format!("{} stopped responding to the dashboard.", machine.name)
-                        },
-                        false,
-                    );
-                    return;
+            match api::wake_machine(&machine.mac).await {
+                Ok(_) => self.follow_power(machine, true).await,
+                Err(error) => {
+                    self.end_power(&machine.mac);
+                    self.notify(error, true);
                 }
             }
-            self.pending.update(|pending| {
-                pending.remove(&machine.mac);
-            });
-            self.notify(
-                "The command was sent, but the status change has not been confirmed yet.",
-                true,
-            );
         });
+    }
+    /// Returns the machine's answer, so the caller can show why it refused.
+    pub async fn shut_down(self, machine: Machine, force: bool) -> Result<(), TurnOffError> {
+        if !self.begin_power(&machine.mac, false) {
+            return Err(TurnOffError::Failed(
+                "Another power command is still running.".into(),
+            ));
+        }
+        match api::turn_off_machine(&machine.mac, force).await {
+            Ok(()) => {
+                self.spawn(self.follow_power(machine, false));
+                Ok(())
+            }
+            Err(error) => {
+                self.end_power(&machine.mac);
+                Err(error)
+            }
+        }
+    }
+    async fn follow_power(self, machine: Machine, wake: bool) {
+        self.notify("Command sent. Waiting for the machine to respond...", false);
+        for _ in 0..20 {
+            gloo_timers::future::TimeoutFuture::new(3000).await;
+            if let Ok(online) = api::get_machine_status(&machine.mac).await
+                && online == wake
+            {
+                self.status_epoch.update(|epoch| *epoch += 1);
+                self.statuses.update(|statuses| {
+                    statuses.insert(
+                        machine.mac.clone(),
+                        if online {
+                            MachineStatus::Online
+                        } else {
+                            MachineStatus::Unreachable
+                        },
+                    );
+                });
+                self.end_power(&machine.mac);
+                self.notify(
+                    if online {
+                        format!("{} is online.", machine.name)
+                    } else {
+                        format!("{} stopped responding to the dashboard.", machine.name)
+                    },
+                    false,
+                );
+                return;
+            }
+        }
+        self.end_power(&machine.mac);
+        self.notify(
+            "The command was sent, but the status change has not been confirmed yet.",
+            true,
+        );
     }
 }
 

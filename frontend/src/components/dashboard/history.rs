@@ -1,6 +1,6 @@
 use super::{
     state::DashboardRoute,
-    widgets::{ErrorMessage, Icon},
+    widgets::{ErrorMessage, Icon, Menu, dismiss_menu},
 };
 use crate::{
     api,
@@ -13,7 +13,6 @@ use leptos_router::{
     hooks::{use_location, use_navigate},
 };
 use std::collections::{BTreeMap, BTreeSet};
-use wasm_bindgen::JsCast;
 
 const DEFAULT_DATE_RANGE: &str = "today";
 const SERVICE_PORT_QUERY: &str = "service";
@@ -141,31 +140,7 @@ fn HistoryServiceFilter(
 ) -> impl IntoView {
     let query = RwSignal::new(String::new());
     let picker = NodeRef::<leptos::html::Details>::new();
-    let trigger = NodeRef::<leptos::html::Summary>::new();
     let search = NodeRef::<leptos::html::Input>::new();
-    let close = move || {
-        if let Some(element) = picker.get_untracked() {
-            let _ = element.remove_attribute("open");
-        }
-    };
-    let dismiss = move || {
-        close();
-        if let Some(element) = trigger.get_untracked() {
-            let _ = element.focus();
-        }
-    };
-    let outside =
-        leptos::leptos_dom::helpers::window_event_listener(leptos::ev::click, move |event| {
-            if let Some(element) = picker.get_untracked()
-                && let Some(target) = event
-                    .target()
-                    .and_then(|target| target.dyn_into::<web_sys::Node>().ok())
-                && !element.contains(Some(&target))
-            {
-                close();
-            }
-        });
-    on_cleanup(move || outside.remove());
     let label = move || {
         selected.with(|ports| match ports.len() {
             0 => "All services".to_owned(),
@@ -219,9 +194,9 @@ fn HistoryServiceFilter(
     view! {
         <div class="activity-service-field">
             <span id="activity-service-label">"Services"</span>
-            <details
+            <Menu
                 class="activity-service-picker"
-                node_ref=picker
+                menu=picker
                 on:toggle=move |_| {
                     if picker.get_untracked().is_some_and(|e| e.has_attribute("open")) {
                         query.set(String::new());
@@ -230,29 +205,9 @@ fn HistoryServiceFilter(
                         }
                     }
                 }
-                on:keydown=move |event: web_sys::KeyboardEvent| {
-                    if event.key() == "Escape"
-                        && picker.get_untracked().is_some_and(|e| e.has_attribute("open"))
-                    {
-                        event.prevent_default();
-                        event.stop_propagation();
-                        dismiss();
-                    }
-                }
-                on:focusout=move |event: web_sys::FocusEvent| {
-                    if let Some(element) = picker.get_untracked()
-                        && let Some(target) = event
-                            .related_target()
-                            .and_then(|target| target.dyn_into::<web_sys::Node>().ok())
-                        && !element.contains(Some(&target))
-                    {
-                        close();
-                    }
-                }
             >
                 <summary
                     id="activity-service"
-                    node_ref=trigger
                     aria-label=move || format!("Filter services: {}", label())
                     title=label
                 >
@@ -321,12 +276,12 @@ fn HistoryServiceFilter(
                         >
                             "All services"
                         </button>
-                        <button type="button" on:click=move |_| dismiss()>
+                        <button type="button" on:click=move |_| dismiss_menu(picker)>
                             "Done"
                         </button>
                     </div>
                 </div>
-            </details>
+            </Menu>
         </div>
     }
 }

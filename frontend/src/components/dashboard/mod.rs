@@ -1,20 +1,24 @@
 mod browser;
 mod catalog;
 mod history;
+mod keep_awake;
+mod local;
 mod machine;
 mod machine_page;
 mod onboarding;
 mod services;
 mod setup;
+mod shutdown;
 mod state;
 mod widgets;
+
+pub use local::LocalPage;
 
 use crate::{api, models::Machine};
 use futures::{StreamExt, stream};
 use leptos::prelude::*;
 use state::{DashboardRoute, DashboardState, DialogView, MachineStatus, RegistrationStage};
-use wasm_bindgen::JsCast;
-use widgets::Icon;
+use widgets::{Icon, Modal, Topbar};
 
 pub fn new_machine() -> Machine {
     Machine {
@@ -28,12 +32,10 @@ pub fn new_machine() -> Machine {
 #[component]
 pub fn HomePage() -> impl IntoView {
     let state = DashboardState::new();
-    let light = RwSignal::new(browser::initial_theme());
     let menu = RwSignal::new(false);
     let booted = RwSignal::new(false);
     let onboarding_error = RwSignal::new(None::<String>);
     let onboarding_loading = RwSignal::new(false);
-    let dialog = NodeRef::<leptos::html::Dialog>::new();
     let location = leptos_router::hooks::use_location();
     let navigate = leptos_router::hooks::use_navigate();
     state
@@ -131,17 +133,6 @@ pub fn HomePage() -> impl IntoView {
             gloo_timers::future::TimeoutFuture::new(5000).await;
         }
     });
-    Effect::new(move |_| {
-        let open = state.dialog.get().is_some();
-        if let Some(element) = dialog.get() {
-            if open && !element.open() {
-                let _ = element.show_modal();
-                browser::focus_dialog();
-            } else if !open && element.open() {
-                element.close();
-            }
-        }
-    });
     let resume = move || {
         if let Some(progress) = state.onboarding.get_untracked()
             && let Some(machine) = progress.pending_machine
@@ -173,37 +164,18 @@ pub fn HomePage() -> impl IntoView {
                 }
             }
         >
-            <header class="topbar">
-                <a class="brand" href="/" aria-label="Wakezilla home">
-                    <img src="/images/wakezilla.png" alt="" width="47" height="40" />
-                    <span>"wakezilla"<span class="brand-period">"."</span></span>
-                </a>
-                <div class="topbar-actions">
-                    <Show when=move || state.registration.get().is_none()>
-                        <button
-                            class="icon-button mobile-menu-toggle"
-                            aria-label="Open navigation"
-                            aria-expanded=move || menu.get().to_string()
-                            on:click=move |_| menu.update(|m| *m = !*m)
-                        >
-                            <Icon name="list" />
-                        </button>
-                    </Show>
+            <Topbar>
+                <Show when=move || state.registration.get().is_none()>
                     <button
-                        class="icon-button"
-                        id="theme-toggle"
-                        aria-label="Light theme"
-                        aria-pressed=move || light.get().to_string()
-                        title=move || if light.get() { "Use dark theme" } else { "Use light theme" }
-                        on:click=move |_| {
-                            light.update(|v| *v = !*v);
-                            browser::apply_theme(light.get_untracked());
-                        }
+                        class="icon-button mobile-menu-toggle"
+                        aria-label="Open navigation"
+                        aria-expanded=move || menu.get().to_string()
+                        on:click=move |_| menu.update(|m| *m = !*m)
                     >
-                        {move || view! { <Icon name=if light.get() { "moon" } else { "sun" } /> }}
+                        <Icon name="list" />
                     </button>
-                </div>
-            </header>
+                </Show>
+            </Topbar>
             <Show
                 when=move || !state.loading.get() && state.error.get().is_none()
                 fallback=move || {
@@ -338,78 +310,36 @@ pub fn HomePage() -> impl IntoView {
                     </main>
                 </Show>
             </Show>
-            <dialog
-                node_ref=dialog
-                aria-labelledby="modal-title"
-                data-view=move || match state.dialog.get() {
+            <Modal
+                open=Signal::derive(move || state.dialog.with(Option::is_some))
+                view=Signal::derive(move || match state.dialog.get() {
                     Some(DialogView::Service { .. }) => "service",
                     _ => "detail",
-                }
-                on:cancel=move |e: web_sys::Event| {
-                    e.prevent_default();
-                    state.dialog.set(None);
-                }
-                on:close=move |_| state.dialog.set(None)
-                on:click=move |e| {
-                    if e
-                        .target()
-                        .is_some_and(|t| t.dyn_ref::<web_sys::HtmlDialogElement>().is_some())
-                    {
-                        state.dialog.set(None);
-                    }
-                }
+                })
+                on_close=Callback::new(move |()| state.dialog.set(None))
             >
-                <div id="modal-content">
-                    {move || {
-                        state
-                            .dialog
-                            .get()
-                            .map(|v| match v {
-                                DialogView::Service { machine, service } => {
-                                    view! {
-                                        <catalog::ServiceEditor
-                                            state
-                                            machine=*machine
-                                            original=service
-                                        />
-                                    }
-                                        .into_any()
+                {move || {
+                    state
+                        .dialog
+                        .get()
+                        .map(|v| match v {
+                            DialogView::Service { machine, service } => {
+                                view! {
+                                    <catalog::ServiceEditor
+                                        state
+                                        machine=*machine
+                                        original=service
+                                    />
                                 }
-                                DialogView::Shutdown { machine } => {
-                                    let machine = StoredValue::new(*machine);
-                                    view! {
-                                        <widgets::ModalHeader
-                                            state
-                                            title=Signal::derive(move || {
-                                                format!("Shut down {}?", machine.get_value().name)
-                                            })
-                                            subtitle="This machine's services will be unavailable after shutdown."
-                                            eyebrow="POWER"
-                                        />
-                                        <div class="modal-actions">
-                                            <button
-                                                class="button"
-                                                on:click=move |_| state.dialog.set(None)
-                                            >
-                                                "Cancel"
-                                            </button>
-                                            <button
-                                                class="button button-danger"
-                                                on:click=move |_| {
-                                                    state.power(machine.get_value(), false);
-                                                    state.dialog.set(None);
-                                                }
-                                            >
-                                                "Shut down"
-                                            </button>
-                                        </div>
-                                    }
-                                        .into_any()
-                                }
-                            })
-                    }}
-                </div>
-            </dialog>
+                                    .into_any()
+                            }
+                            DialogView::Shutdown { machine } => {
+                                view! { <shutdown::ShutdownDialog state machine=*machine /> }
+                                    .into_any()
+                            }
+                        })
+                }}
+            </Modal>
             <div
                 class="toast"
                 class:visible=move || state.toast.get().is_some()

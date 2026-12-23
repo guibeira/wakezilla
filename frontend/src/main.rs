@@ -9,7 +9,7 @@ use leptos_router::{
     path,
 };
 
-use components::HomePage;
+use components::{HomePage, LocalPage};
 
 #[component]
 fn App() -> impl IntoView {
@@ -22,6 +22,7 @@ fn App() -> impl IntoView {
             <Routes fallback=|| {
                 view! { <p>"Page not found. "<a href="/">"Return to dashboard"</a></p> }
             }>
+                <Route path=path!("/local") view=LocalPage />
                 <Route path=path!("/*any") view=HomePage />
             </Routes>
         </Router>
