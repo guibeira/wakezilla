@@ -82,7 +82,7 @@ pub async fn run(args: HoldArgs) -> Result<i32> {
     } else if let Some((program, arguments)) = args.command.split_first() {
         // The reason is visible on the network, and arguments can hold passwords.
         let reason = args.reason.unwrap_or_else(|| program_name(program));
-        let id = client
+        client
             .hold(&NewHold {
                 reason,
                 pid: Some(std::process::id()),
@@ -92,11 +92,10 @@ pub async fn run(args: HoldArgs) -> Result<i32> {
             .context("The command was not started")?;
         let mut command = Command::new(program);
         command.args(arguments);
-        let result = run_command(command).await;
-        if result.is_err() {
-            let _ = client.release(id).await;
-        }
-        return result.with_context(|| format!("Could not run {}", program_name(program)));
+        // If it cannot run, this process ends and the hold ends with it.
+        return run_command(command)
+            .await
+            .with_context(|| format!("Could not run {}", program_name(program)));
     } else {
         let reason = args.reason.unwrap_or_else(|| match args.pid {
             Some(pid) => format!("PID {pid}"),
