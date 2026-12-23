@@ -38,6 +38,8 @@ const YELLOW: ratatui::style::Color = ratatui::style::Color::Rgb(249, 226, 175);
 const MAUVE: ratatui::style::Color = ratatui::style::Color::Rgb(203, 166, 247);
 
 const FORCE_QUESTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longer than a double tap and than the repeat delay of a held key.
+const FORCE_KEY_PAUSE: Duration = Duration::from_secs(1);
 
 pub struct TuiConfig {
     pub api_base_url: String,
@@ -229,6 +231,7 @@ struct ForceQuestion {
     mac: String,
     refusal: RemoteTurnOffRefusal,
     asked_at: Instant,
+    last_t: Instant,
 }
 
 struct App {
@@ -333,6 +336,10 @@ impl App {
     }
 
     async fn refresh_if_due(&mut self) {
+        // A slow refresh would hide the question while its time runs.
+        if self.open_force_question().is_some() {
+            return;
+        }
         if self.last_refresh.elapsed() >= Duration::from_secs(30) {
             self.refresh().await;
         }
@@ -359,10 +366,12 @@ impl App {
         match self.client.turn_off_machine(&mac, force).await {
             Ok(TurnOffAnswer::Sent(message)) => self.set_message(message, MessageLevel::Success),
             Ok(TurnOffAnswer::Refused(refusal)) => {
+                let now = Instant::now();
                 self.force_question = Some(ForceQuestion {
                     mac,
                     refusal,
-                    asked_at: Instant::now(),
+                    asked_at: now,
+                    last_t: now,
                 });
             }
             Err(error) => {
@@ -418,12 +427,6 @@ pub async fn run(config: TuiConfig) -> Result<()> {
         if event::poll(Duration::from_millis(100)).context("failed to poll terminal events")? {
             if let Event::Key(key) = event::read().context("failed to read terminal event")? {
                 handle_key(&mut app, key).await;
-                // Keys typed before the question was visible must not answer it.
-                while app.force_question.is_some()
-                    && event::poll(Duration::ZERO).context("failed to poll terminal events")?
-                {
-                    event::read().context("failed to read terminal event")?;
-                }
             }
         }
 
@@ -445,13 +448,15 @@ async fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    let question_was_open = app.open_force_question().is_some();
-    app.force_question = None;
-    if question_was_open {
-        if key.code == KeyCode::Char('t') {
-            app.turn_off_selected(true).await;
-        } else {
+    let question_is_open = app.open_force_question().is_some();
+    if let Some(mut question) = app.force_question.take().filter(|_| question_is_open) {
+        if key.code != KeyCode::Char('t') {
             app.set_message("Turn off cancelled", MessageLevel::Info);
+        } else if question.last_t.elapsed() < FORCE_KEY_PAUSE {
+            question.last_t = Instant::now();
+            app.force_question = Some(question);
+        } else {
+            app.turn_off_selected(true).await;
         }
         return;
     }
@@ -968,6 +973,13 @@ mod tests {
         handle_key(app, KeyEvent::new(code, KeyModifiers::NONE)).await;
     }
 
+    /// Moves the open question back in time.
+    fn wait(app: &mut App, millis: u64) {
+        let question = app.force_question.as_mut().unwrap();
+        question.asked_at -= Duration::from_millis(millis);
+        question.last_t -= Duration::from_millis(millis);
+    }
+
     fn screen(app: &App) -> String {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| render(frame, app)).unwrap();
@@ -990,6 +1002,7 @@ mod tests {
         assert!(shown.contains("NAS is still working"), "{shown}");
         assert!(shown.contains("process rsync"), "{shown}");
 
+        wait(&mut app, 1_000);
         press(&mut app, KeyCode::Char('t')).await;
         assert_eq!(api.turn_offs(), [normal("nas"), forced("nas")]);
         assert!(!screen(&app).contains("still working"));
@@ -1025,10 +1038,38 @@ mod tests {
     async fn the_question_expires_after_ten_seconds() {
         let (api, mut app) = FakeApi::start().await;
         press(&mut app, KeyCode::Char('t')).await;
-        app.force_question.as_mut().unwrap().asked_at -= Duration::from_secs(10);
+        wait(&mut app, 10_000);
         assert!(!screen(&app).contains("still working"));
         press(&mut app, KeyCode::Char('t')).await;
         assert_eq!(api.turn_offs(), [normal("nas"), normal("nas")]);
+    }
+
+    #[tokio::test]
+    async fn a_double_tap_or_a_held_key_does_not_force() {
+        let (api, mut app) = FakeApi::start().await;
+        press(&mut app, KeyCode::Char('t')).await;
+        for pause in [0, 500, 900, 900] {
+            wait(&mut app, pause);
+            press(&mut app, KeyCode::Char('t')).await;
+            assert_eq!(api.turn_offs(), [normal("nas")]);
+            assert!(screen(&app).contains("NAS is still working"));
+        }
+        wait(&mut app, 1_000);
+        press(&mut app, KeyCode::Char('t')).await;
+        assert_eq!(api.turn_offs(), [normal("nas"), forced("nas")]);
+    }
+
+    #[tokio::test]
+    async fn the_automatic_refresh_waits_for_the_question() {
+        let (_api, mut app) = FakeApi::start().await;
+        press(&mut app, KeyCode::Char('t')).await;
+        app.last_refresh -= Duration::from_secs(31);
+        app.refresh_if_due().await;
+        assert!(app.last_refresh.elapsed() >= Duration::from_secs(31));
+
+        wait(&mut app, 10_000);
+        app.refresh_if_due().await;
+        assert!(app.last_refresh.elapsed() < Duration::from_secs(31));
     }
 
     /// Windows also reports the release of each key.
