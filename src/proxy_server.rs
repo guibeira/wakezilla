@@ -657,7 +657,7 @@ fn validate_machine_for_server(
     if machine.ip.parse().is_ok_and(reaches_local_client) {
         return Err(HashMap::from([(
             "port_forwards".into(),
-            vec!["This target port belongs to the Wakezilla client on this computer".into()],
+            vec![forward::LOCAL_CLIENT_TARGET.into()],
         )]));
     }
     Ok(())

@@ -33,6 +33,9 @@ pub(crate) fn is_this_computer(ip: IpAddr) -> bool {
     ip.is_loopback() || ip.is_unspecified()
 }
 
+pub(crate) const LOCAL_CLIENT_TARGET: &str =
+    "This target port belongs to the Wakezilla client on this computer";
+
 /// The local client trusts connections from its own computer. A forward to it would
 /// give that trust to the whole network.
 pub(crate) fn is_local_client(target: SocketAddr, config: &Config) -> bool {

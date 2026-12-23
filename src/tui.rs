@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -19,9 +19,11 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap},
     Frame, Terminal,
 };
-use reqwest::{Client, Response};
+use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
-use wakezilla_common::{AccessHistory, DeleteMachinePayload, Machine};
+use wakezilla_common::{
+    AccessHistory, DeleteMachinePayload, Machine, RemoteTurnOff, RemoteTurnOffRefusal,
+};
 
 use crate::access_log::now_millis;
 
@@ -34,6 +36,8 @@ const GREEN: ratatui::style::Color = ratatui::style::Color::Rgb(166, 227, 161);
 const RED: ratatui::style::Color = ratatui::style::Color::Rgb(243, 139, 168);
 const YELLOW: ratatui::style::Color = ratatui::style::Color::Rgb(249, 226, 175);
 const MAUVE: ratatui::style::Color = ratatui::style::Color::Rgb(203, 166, 247);
+
+const FORCE_QUESTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct TuiConfig {
     pub api_base_url: String,
@@ -113,30 +117,33 @@ impl ApiClient {
     }
 
     async fn wake_machine(&self, mac: &str) -> Result<String> {
-        self.post_machine_action(mac, "wake").await
-    }
-
-    async fn turn_off_machine(&self, mac: &str) -> Result<String> {
-        self.post_machine_action(mac, "remote-turn-off").await
-    }
-
-    async fn post_machine_action(&self, mac: &str, action: &str) -> Result<String> {
-        #[derive(Deserialize)]
-        struct MessageBody {
-            message: String,
-        }
-
         let response = self
             .http
-            .post(self.url(&format!("/api/machines/{mac}/{action}")))
+            .post(self.url(&format!("/api/machines/{mac}/wake")))
             .send()
             .await
-            .with_context(|| format!("failed to request {action} for {mac}"))?;
+            .with_context(|| format!("failed to request wake for {mac}"))?;
+        action_message(response).await
+    }
 
-        let body: MessageBody = json_response(response)
+    async fn turn_off_machine(&self, mac: &str, force: bool) -> Result<TurnOffAnswer> {
+        let mut request = self
+            .http
+            .post(self.url(&format!("/api/machines/{mac}/remote-turn-off")))
+            // The proxy can wait 5 seconds for each of two requests to the machine.
+            .timeout(Duration::from_secs(12));
+        if force {
+            request = request.json(&RemoteTurnOff { force });
+        }
+        let response = request
+            .send()
             .await
-            .with_context(|| format!("failed to decode {action} response for {mac}"))?;
-        Ok(body.message)
+            .with_context(|| format!("failed to request remote-turn-off for {mac}"))?;
+        if response.status() == StatusCode::CONFLICT {
+            let refusal = response.json().await.context("invalid JSON response")?;
+            return Ok(TurnOffAnswer::Refused(refusal));
+        }
+        action_message(response).await.map(TurnOffAnswer::Sent)
     }
 
     async fn delete_machine(&self, mac: &str) -> Result<String> {
@@ -176,6 +183,21 @@ impl ApiClient {
     }
 }
 
+enum TurnOffAnswer {
+    Sent(String),
+    Refused(RemoteTurnOffRefusal),
+}
+
+async fn action_message(response: Response) -> Result<String> {
+    #[derive(Deserialize)]
+    struct MessageBody {
+        message: String,
+    }
+
+    let body: MessageBody = json_response(response).await?;
+    Ok(body.message)
+}
+
 async fn json_response<T>(response: Response) -> Result<T>
 where
     T: serde::de::DeserializeOwned,
@@ -202,6 +224,13 @@ struct StatusMessage {
     created_at: Instant,
 }
 
+/// The machine refused to turn off. The same key again forces it.
+struct ForceQuestion {
+    mac: String,
+    refusal: RemoteTurnOffRefusal,
+    asked_at: Instant,
+}
+
 struct App {
     client: ApiClient,
     machines: Vec<Machine>,
@@ -211,6 +240,7 @@ struct App {
     loading: bool,
     should_quit: bool,
     confirm_delete: bool,
+    force_question: Option<ForceQuestion>,
     message: Option<StatusMessage>,
     last_refresh: Instant,
 }
@@ -226,6 +256,7 @@ impl App {
             loading: true,
             should_quit: false,
             confirm_delete: false,
+            force_question: None,
             message: None,
             last_refresh: Instant::now() - Duration::from_secs(31),
         }
@@ -233,6 +264,13 @@ impl App {
 
     fn selected_machine(&self) -> Option<&Machine> {
         self.machines.get(self.selected)
+    }
+
+    fn open_force_question(&self) -> Option<&ForceQuestion> {
+        let machine = self.selected_machine()?;
+        self.force_question.as_ref().filter(|question| {
+            question.mac == machine.mac && question.asked_at.elapsed() < FORCE_QUESTION_TIMEOUT
+        })
     }
 
     fn next(&mut self) {
@@ -312,14 +350,21 @@ impl App {
         }
     }
 
-    async fn turn_off_selected(&mut self) {
+    async fn turn_off_selected(&mut self, force: bool) {
         let Some(mac) = self.selected_machine().map(|machine| machine.mac.clone()) else {
             self.set_message("No machine selected", MessageLevel::Info);
             return;
         };
 
-        match self.client.turn_off_machine(&mac).await {
-            Ok(message) => self.set_message(message, MessageLevel::Success),
+        match self.client.turn_off_machine(&mac, force).await {
+            Ok(TurnOffAnswer::Sent(message)) => self.set_message(message, MessageLevel::Success),
+            Ok(TurnOffAnswer::Refused(refusal)) => {
+                self.force_question = Some(ForceQuestion {
+                    mac,
+                    refusal,
+                    asked_at: Instant::now(),
+                });
+            }
             Err(error) => {
                 self.set_message(format!("Turn off failed: {error}"), MessageLevel::Error)
             }
@@ -373,6 +418,12 @@ pub async fn run(config: TuiConfig) -> Result<()> {
         if event::poll(Duration::from_millis(100)).context("failed to poll terminal events")? {
             if let Event::Key(key) = event::read().context("failed to read terminal event")? {
                 handle_key(&mut app, key).await;
+                // Keys typed before the question was visible must not answer it.
+                while app.force_question.is_some()
+                    && event::poll(Duration::ZERO).context("failed to poll terminal events")?
+                {
+                    event::read().context("failed to read terminal event")?;
+                }
             }
         }
 
@@ -384,8 +435,24 @@ pub async fn run(config: TuiConfig) -> Result<()> {
 }
 
 async fn handle_key(app: &mut App, key: KeyEvent) {
+    // Windows also reports key releases. One must not count as a second press.
+    if key.kind == KeyEventKind::Release {
+        return;
+    }
+
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.should_quit = true;
+        return;
+    }
+
+    let question_was_open = app.open_force_question().is_some();
+    app.force_question = None;
+    if question_was_open {
+        if key.code == KeyCode::Char('t') {
+            app.turn_off_selected(true).await;
+        } else {
+            app.set_message("Turn off cancelled", MessageLevel::Info);
+        }
         return;
     }
 
@@ -415,7 +482,7 @@ async fn handle_key(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('r') => app.refresh().await,
         KeyCode::Char('w') => app.wake_selected().await,
-        KeyCode::Char('t') => app.turn_off_selected().await,
+        KeyCode::Char('t') => app.turn_off_selected(false).await,
         KeyCode::Char('d') if app.selected_machine().is_some() => {
             app.confirm_delete = true;
         }
@@ -439,6 +506,9 @@ fn render(frame: &mut Frame, app: &App) {
 
     if app.confirm_delete {
         render_delete_overlay(frame, frame.area());
+    }
+    if let Some(question) = app.open_force_question() {
+        render_force_overlay(frame, frame.area(), &question.refusal);
     }
 }
 
@@ -769,8 +839,210 @@ fn render_delete_overlay(frame: &mut Frame, area: Rect) {
     frame.render_widget(content, popup);
 }
 
+fn render_force_overlay(frame: &mut Frame, area: Rect, refusal: &RemoteTurnOffRefusal) {
+    const MAX_REASONS: usize = 6;
+
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            refusal.message.clone(),
+            Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+        )),
+    ];
+    lines.extend(
+        refusal
+            .reasons
+            .iter()
+            .take(MAX_REASONS)
+            .map(|reason| Line::from(Span::styled(reason.clone(), Style::default().fg(TEXT)))),
+    );
+    if refusal.reasons.len() > MAX_REASONS {
+        let hidden = refusal.reasons.len() - MAX_REASONS;
+        lines.push(Line::from(format!("and {hidden} more")));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" t ", Style::default().fg(RED).add_modifier(Modifier::BOLD)),
+        Span::raw("turn off anyway  "),
+        Span::styled(
+            " any other key ",
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("cancel"),
+    ]));
+
+    let popup = centered_rect(64, lines.len() as u16 + 2, area);
+    frame.render_widget(ratatui::widgets::Clear, popup);
+    let content = Paragraph::new(lines)
+        .alignment(ratatui::layout::Alignment::Center)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(YELLOW))
+                .title(" Confirm "),
+        );
+    frame.render_widget(content, popup);
+}
+
 fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     Rect::new(x, y, width.min(area.width), height.min(area.height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        extract::{Path, State},
+        routing::{get, post},
+        Router,
+    };
+    use ratatui::backend::TestBackend;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    /// Refuses every shutdown without `force` and records `(mac, body)`.
+    #[derive(Clone, Default)]
+    struct FakeApi {
+        turn_offs: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl FakeApi {
+        async fn turn_off(
+            State(api): State<Self>,
+            Path(mac): Path<String>,
+            body: String,
+        ) -> (axum::http::StatusCode, axum::Json<Value>) {
+            let force = body == r#"{"force":true}"#;
+            api.turn_offs.lock().unwrap().push((mac, body));
+            if force {
+                return (
+                    axum::http::StatusCode::OK,
+                    axum::Json(json!({"message": "Sent"})),
+                );
+            }
+            let refusal = json!({
+                "message": "NAS is still working", "state": "busy",
+                "reasons": ["process rsync"]
+            });
+            (axum::http::StatusCode::CONFLICT, axum::Json(refusal))
+        }
+
+        async fn machines() -> axum::Json<Value> {
+            let machine = |name, mac| {
+                json!({
+                    "name": name, "mac": mac, "ip": "192.0.2.1", "description": null,
+                    "turn_off_port": 9, "can_be_turned_off": true,
+                    "inactivity_period": 0, "port_forwards": []
+                })
+            };
+            axum::Json(json!([
+                machine("NAS", "nas"),
+                machine("Desktop", "desktop")
+            ]))
+        }
+
+        /// The TUI with two machines loaded and the first one selected.
+        async fn start() -> (Self, App) {
+            let api = Self::default();
+            let router = Router::new()
+                .route("/api/machines", get(Self::machines))
+                .route("/api/machines/:mac/remote-turn-off", post(Self::turn_off))
+                .with_state(api.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            let mut app = App::new(ApiClient::new(url).unwrap());
+            app.refresh().await;
+            assert_eq!(app.machines.len(), 2);
+            (api, app)
+        }
+
+        fn turn_offs(&self) -> Vec<(String, String)> {
+            self.turn_offs.lock().unwrap().clone()
+        }
+    }
+
+    async fn press(app: &mut App, code: KeyCode) {
+        handle_key(app, KeyEvent::new(code, KeyModifiers::NONE)).await;
+    }
+
+    fn screen(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| render(frame, app)).unwrap();
+        terminal.backend().to_string()
+    }
+
+    fn normal(mac: &str) -> (String, String) {
+        (mac.into(), String::new())
+    }
+
+    fn forced(mac: &str) -> (String, String) {
+        (mac.into(), r#"{"force":true}"#.into())
+    }
+
+    #[tokio::test]
+    async fn a_busy_machine_shows_the_reasons_and_a_second_t_forces() {
+        let (api, mut app) = FakeApi::start().await;
+        press(&mut app, KeyCode::Char('t')).await;
+        let shown = screen(&app);
+        assert!(shown.contains("NAS is still working"), "{shown}");
+        assert!(shown.contains("process rsync"), "{shown}");
+
+        press(&mut app, KeyCode::Char('t')).await;
+        assert_eq!(api.turn_offs(), [normal("nas"), forced("nas")]);
+        assert!(!screen(&app).contains("still working"));
+    }
+
+    #[tokio::test]
+    async fn any_other_key_cancels_and_does_nothing_else() {
+        for key in [KeyCode::Char('q'), KeyCode::Esc, KeyCode::Char('d')] {
+            let (api, mut app) = FakeApi::start().await;
+            press(&mut app, KeyCode::Char('t')).await;
+            press(&mut app, key).await;
+            assert!(!app.should_quit);
+            assert!(!app.confirm_delete);
+            assert!(!screen(&app).contains("still working"));
+
+            press(&mut app, KeyCode::Char('t')).await;
+            assert_eq!(api.turn_offs(), [normal("nas"), normal("nas")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_selection_change_cancels() {
+        let (api, mut app) = FakeApi::start().await;
+        press(&mut app, KeyCode::Char('t')).await;
+        // A refresh can move the selection to another machine.
+        app.next();
+        assert!(!screen(&app).contains("still working"));
+        press(&mut app, KeyCode::Char('t')).await;
+        assert_eq!(api.turn_offs(), [normal("nas"), normal("desktop")]);
+    }
+
+    #[tokio::test]
+    async fn the_question_expires_after_ten_seconds() {
+        let (api, mut app) = FakeApi::start().await;
+        press(&mut app, KeyCode::Char('t')).await;
+        app.force_question.as_mut().unwrap().asked_at -= Duration::from_secs(10);
+        assert!(!screen(&app).contains("still working"));
+        press(&mut app, KeyCode::Char('t')).await;
+        assert_eq!(api.turn_offs(), [normal("nas"), normal("nas")]);
+    }
+
+    /// Windows also reports the release of each key.
+    #[tokio::test]
+    async fn releasing_the_key_does_not_confirm() {
+        let (api, mut app) = FakeApi::start().await;
+        press(&mut app, KeyCode::Char('t')).await;
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Char('t'),
+            KeyModifiers::NONE,
+            event::KeyEventKind::Release,
+        );
+        handle_key(&mut app, release).await;
+        assert_eq!(api.turn_offs(), [normal("nas")]);
+        assert!(screen(&app).contains("NAS is still working"));
+    }
 }
