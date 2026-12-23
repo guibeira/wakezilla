@@ -222,7 +222,8 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
         .expect("keep-awake work must not panic")
 }
 
-/// Cuts a long reason. A refusal would leave the work without protection.
+/// Cuts a long reason. The proxy does not read an answer that is too long, and to refuse
+/// the hold would leave its work without protection.
 fn short(mut reason: String) -> String {
     if let Some((end, _)) = reason.char_indices().nth(MAX_REASON_CHARS) {
         reason.truncate(end);

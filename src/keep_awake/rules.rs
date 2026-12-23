@@ -57,6 +57,12 @@ impl RulesFile {
                 "The rules changed since you opened them",
             ));
         }
+        // A save runs as root, so it must not go to a place that another user can choose.
+        if self.path.is_symlink() {
+            return Err(needs_attention(
+                "keep-awake.toml is a link. Edit the real file and restart the client service",
+            ));
+        }
         let on_disk = read(&self.path)
             .map(|bytes| bytes.map_or_else(|| ABSENT.to_owned(), |bytes| revision(&bytes)));
         if on_disk.ok().as_ref() != Some(&self.revision) {
@@ -96,11 +102,6 @@ fn revision(bytes: &[u8]) -> String {
 }
 
 fn replace(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    // The owner can keep the real file in another place.
-    let path = &match path.canonicalize() {
-        Err(error) if error.kind() == ErrorKind::NotFound => path.to_owned(),
-        real => real?,
-    };
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -169,7 +170,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_save_keeps_a_link_and_changes_the_real_file() {
+    fn a_link_is_read_but_never_saved() {
         let (dir, owner) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (link, real) = (
             dir.path().join("keep-awake.toml"),
@@ -180,13 +181,12 @@ mod tests {
 
         let mut file = RulesFile::load(link.clone());
         assert_eq!(file.rules.grace_minutes, 3);
-        save(&mut file, with_rule("one")).unwrap();
-        save(&mut file, with_rule("two")).unwrap();
+        assert!(matches!(
+            save(&mut file, with_rule("one")),
+            Err(Error::Conflict(KeepAwakeErrorCode::FileNeedsAttention, _))
+        ));
         assert!(link.is_symlink());
-        assert_eq!(RulesFile::load(real).rules, with_rule("two"));
-        for dir in [&dir, &owner] {
-            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-        }
+        assert_eq!(std::fs::read(&real).unwrap(), b"grace_minutes = 3");
     }
 
     #[cfg(unix)]

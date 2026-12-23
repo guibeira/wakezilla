@@ -6,6 +6,7 @@ use tokio::time::Instant;
 use wakezilla_common::{AwakeState, KeepAwakeRules, ProcessRule, RuleStatus};
 
 use super::processes::{Process, Sample};
+use super::short;
 
 /// A shorter retry could not learn anything new.
 const MIN_RETRY_SECS: u64 = super::SAMPLE_INTERVAL.as_secs();
@@ -52,7 +53,7 @@ pub fn decide(snapshot: &Snapshot<'_>) -> Decision {
         .map(|rule| {
             let status = rule_status(rule, snapshot);
             if status.active {
-                reasons.push(rule_reason(rule, status.io_kbps));
+                reasons.push(short(rule_reason(rule, status.io_kbps)));
             }
             status
         })
@@ -67,7 +68,7 @@ pub fn decide(snapshot: &Snapshot<'_>) -> Decision {
         snapshot
             .locks
             .iter()
-            .map(|lock| format!("system lock: {lock}")),
+            .map(|lock| short(format!("system lock: {lock}"))),
     );
 
     let work = match snapshot.work {
@@ -292,6 +293,22 @@ mod tests {
                 "system lock: Unattended Upgrades (upgrade in progress)",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn long_names_do_not_make_a_long_refusal() {
+        let name = "x".repeat(70_000);
+        let rules = rules(vec![rule(&name)]);
+        let now = Instant::now();
+        let decision = decide(&Snapshot {
+            processes: &[process(1, &name)],
+            locks: std::slice::from_ref(&name),
+            ..snapshot(&rules, now, Work::None)
+        });
+        assert_eq!(decision.reasons.len(), 2);
+        for reason in decision.reasons {
+            assert!(reason.chars().count() <= 101, "{}", reason.len());
+        }
     }
 
     #[tokio::test]

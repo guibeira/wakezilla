@@ -71,11 +71,6 @@ impl ClientState {
     }
 }
 
-pub fn build_router(shutdown_key: Option<String>) -> Router {
-    let rules_path = crate::config::StorageConfig::default().keep_awake_path();
-    build_router_with(ClientOptions::for_this_machine(shutdown_key, rules_path))
-}
-
 /// Needs a Tokio runtime, because the router samples processes while it lives.
 pub fn build_router_with(options: ClientOptions) -> Router {
     let state = ClientState {
