@@ -92,7 +92,12 @@ fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 
 fn parse(bytes: &[u8]) -> Result<KeepAwakeRules, String> {
     let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
-    let rules: KeepAwakeRules = toml::from_str(text).map_err(|error| error.to_string())?;
+    let rules: KeepAwakeRules = toml::from_str(text).map_err(|error| {
+        // The full error shows the line itself, and the file can be private.
+        let before = error.span().and_then(|span| text.get(..span.start));
+        let line = before.unwrap_or_default().matches('\n').count() + 1;
+        format!("line {line}: {}", error.message())
+    })?;
     rules.validate()?;
     Ok(rules)
 }
@@ -210,6 +215,22 @@ mod tests {
         let result = save(&mut RulesFile::load(path.clone()), rules);
         assert!(matches!(result, Err(Error::Invalid(_))));
         assert!(!path.exists());
+    }
+
+    /// Every program on this computer can read the error, and the file can be a link.
+    #[test]
+    fn an_error_names_the_line_but_does_not_show_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keep-awake.toml");
+        for (text, start) in [
+            ("grace_minutes = 5\nroot:$y$secret:1::\n", "line 2: "),
+            ("grace_minuts = 5\n", "line 1: unknown field"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let error = RulesFile::load(path.clone()).error.unwrap();
+            assert!(error.starts_with(start), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
     }
 
     #[test]
