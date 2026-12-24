@@ -131,7 +131,11 @@ test('asks again before it saves a name that is not in the list', async ({ page,
   await expect(alert).toHaveCount(0);
   await program.press('Enter');
   await expect(alert).toBeVisible();
+  // A held key repeats the submit, and that must not confirm the name.
+  for (let press = 0; press < 5; press++) await program.press('Enter');
+  await expect(alert).toBeVisible();
   expect((await savedRules(page, app)).process).toEqual([]);
+  await page.waitForTimeout(1100);
   await program.press('Enter');
   await expect(dialog).toBeHidden();
   expect((await savedRules(page, app)).process).toEqual([{ name: 'qbitt', min_io_kbps: 50 }]);
@@ -143,6 +147,25 @@ test('asks again before it saves a name that is not in the list', async ({ page,
   await button(editor, 'Save process').click();
   await expect(editor).toBeHidden();
   expect((await savedRules(page, app)).process).toEqual([{ name: 'qbitt', min_io_kbps: 70 }]);
+});
+
+test('asks before it saves a name when the program list is not there yet', async ({ page, app }) => {
+  await openPanel(page, app);
+  let answer;
+  const held = new Promise(resolve => { answer = resolve; });
+  await page.route('**/processes', async route => { await held; await route.continue(); });
+  await button(page, 'Add process').click();
+  const dialog = page.getByRole('dialog', { name: 'Add process', exact: true });
+  const program = dialog.getByLabel('Program', { exact: true });
+  await program.fill('qbit');
+  await program.press('Enter');
+  await expect(dialog.getByRole('alert')).toContainText('The program list is not here');
+  expect((await savedRules(page, app)).process).toEqual([]);
+  answer();
+  await dialog.getByRole('button', { name: /^qbittorrent/ }).click();
+  await button(dialog, 'Add process').click();
+  await expect(dialog).toBeHidden();
+  expect((await savedRules(page, app)).process).toEqual([{ name: 'qbittorrent', min_io_kbps: 50 }]);
 });
 
 test('does not change a number while the user types it', async ({ page, app }) => {

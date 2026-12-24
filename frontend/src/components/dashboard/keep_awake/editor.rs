@@ -32,6 +32,9 @@ fn caption(shown: usize, total: usize) -> String {
 }
 
 /// True for a part of a program name and for different letter case. The rule needs the full name.
+/// Longer than the pause before a held key repeats, so holding Enter cannot confirm a name.
+const CONFIRM_DELAY_MS: f64 = 1000.0;
+
 fn looks_incomplete(programs: &[RunningProgram], name: &str) -> bool {
     !name.is_empty()
         && !programs.iter().any(|program| program.name == name)
@@ -82,6 +85,7 @@ pub fn ProcessEditor(
     let list = NodeRef::<leptos::html::Div>::new();
     let name_input = NodeRef::<leptos::html::Input>::new();
     let name_warning = RwSignal::new(None::<String>);
+    let last_try = StoredValue::new(0.0);
     let saving = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     leptos::task::spawn_local_scoped_with_cancellation(async move {
@@ -148,20 +152,33 @@ pub fn ProcessEditor(
         };
         let typed = name.get_untracked().trim().to_owned();
         let kept = original.with_value(|rule| rule.as_ref().is_some_and(|rule| rule.name == typed));
-        let incomplete = programs.with_untracked(|programs| {
-            looks_incomplete(programs.as_deref().unwrap_or_default(), &typed)
-        });
-        // Each change of the name clears the warning, so this is the second try with the same name.
-        let confirmed = name_warning.with_untracked(Option::is_some);
-        if incomplete && !kept && !confirmed {
-            error.set(None);
-            name_warning.set(Some(format!(
-                "This name is not in the list. Choose a program from the list, or press \"{submit}\" again to use this name."
-            )));
-            if let Some(input) = name_input.get_untracked() {
-                let _ = input.focus();
+        let doubt = programs.with_untracked(|programs| match programs {
+            None => Some(
+                "The program list is not here, so this name was not checked. Wait for the list,",
+            ),
+            Some(programs) if looks_incomplete(programs, &typed) => {
+                Some("This name is not in the list. Choose a program from the list,")
             }
-            return;
+            Some(_) => None,
+        });
+        if let Some(doubt) = doubt.filter(|_| !kept) {
+            let now = js_sys::Date::now();
+            let waited = now - last_try.get_value() >= CONFIRM_DELAY_MS;
+            last_try.set_value(now);
+            // Each change of the name clears the warning, so this is a new try with the same name.
+            let warned = name_warning.with_untracked(Option::is_some);
+            if !warned {
+                error.set(None);
+                name_warning.set(Some(format!(
+                    "{doubt} or press \"{submit}\" again to use this name."
+                )));
+                if let Some(input) = name_input.get_untracked() {
+                    let _ = input.focus();
+                }
+            }
+            if !warned || !waited {
+                return;
+            }
         }
         let rule = ProcessRule {
             name: typed,
