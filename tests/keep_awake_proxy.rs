@@ -259,7 +259,13 @@ async fn a_wrong_key_does_not_reach_a_client_on_this_computer() {
     for ip in ["127.0.0.1", "0.0.0.0"] {
         let mut machine = machine(client.port, &generate_key());
         machine["ip"] = json!(ip);
-        assert_key_rejected(call(state(machine), "GET", "keep-awake", "").await);
+        let answer = call(state(machine), "GET", "keep-awake", "").await;
+        if cfg!(windows) && ip == "0.0.0.0" {
+            // Windows cannot connect to this address, so there is no key check.
+            assert_eq!(answer.1["code"], "unreachable");
+        } else {
+            assert_key_rejected(answer);
+        }
     }
     assert!(client.requests().is_empty());
 
