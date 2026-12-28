@@ -1,8 +1,8 @@
 use anyhow::Result;
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{Host, Json as JsonExtract, Path, Query, State},
-    http::{header, uri::Authority, Method, Request, Response, StatusCode},
+    http::{header, uri::Authority, HeaderMap, Method, Request, Response, StatusCode},
     response::{IntoResponse, Json, Redirect},
     routing::{delete, get, post, put},
     Router,
@@ -11,11 +11,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::{net::TcpListener, sync::RwLock};
-use tower::ServiceBuilder;
 use tower_http::cors::CorsLayer;
 use tracing::{error, info};
+use wakezilla_common::{AwakeState, RemoteTurnOff, RemoteTurnOffRefusal};
 
-use crate::forward;
+use crate::forward::{self, TurnOffOutcome};
 use crate::scanner;
 #[cfg(test)]
 use crate::web::Machine;
@@ -103,7 +103,7 @@ fn not_found() -> Response<Body> {
         .unwrap()
 }
 
-fn asset_response(path: &str) -> Response<Body> {
+pub(crate) fn asset_response(path: &str) -> Response<Body> {
     let trimmed = path.trim_start_matches('/');
     let target = if trimmed.is_empty() {
         "index.html"
@@ -253,13 +253,9 @@ pub async fn start_with_shutdown(
         web::start_proxy_if_configured(machine, &state);
     }
 
-    let app = build_router(state.clone());
-    let endpoints = api_routes(state.clone());
-    let app = app.merge(endpoints);
-
-    let cors_layer = CorsLayer::permissive();
-
-    let app = app.layer(ServiceBuilder::new().layer(cors_layer).into_inner());
+    let app = build_router(state.clone())
+        .layer(CorsLayer::permissive())
+        .merge(api_routes(state.clone()));
     info!("listening on http://{}", listener.local_addr()?);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
@@ -316,10 +312,6 @@ pub fn api_routes(state: AppState) -> Router {
             get(get_access_history_api),
         )
         .route("/api/machines/:mac", put(update_machine_api))
-        .route(
-            "/api/machines/:mac/remote-turn-off",
-            post(api_turn_off_remote_machine),
-        )
         .route("/api/machines/:mac/wake", post(api_wake_machine))
         .route("/api/machines/:mac/is-on", get(is_machine_on_api))
         .route("/api/machines/:mac/shutdown-setup", get(get_shutdown_setup))
@@ -332,6 +324,13 @@ pub fn api_routes(state: AppState) -> Router {
             post(rotate_shutdown_key),
         )
         .route("/api/machines/delete", delete(delete_machine_api))
+        .layer(CorsLayer::permissive())
+        // The routes below stay closed to other sites.
+        .merge(crate::keep_awake_proxy::routes())
+        .route(
+            "/api/machines/:mac/remote-turn-off",
+            post(api_turn_off_remote_machine),
+        )
         .with_state(state)
 }
 
@@ -407,6 +406,8 @@ async fn verify_shutdown_setup(
                     "Failed to persist shutdown setup",
                 ));
             }
+            // Requests with the old key failed, and that can have ended the retries.
+            state.turn_off_limiter.update_last_request(&mac);
             Ok(Json(setup))
         }
         forward::ClientVerification::KeyMismatch => {
@@ -414,7 +415,7 @@ async fn verify_shutdown_setup(
             setup.status = ShutdownSetupStatus::KeyMismatch;
             Ok(Json(setup))
         }
-        forward::ClientVerification::Unreachable => {
+        forward::ClientVerification::Outdated | forward::ClientVerification::Unreachable => {
             let mut setup = shutdown_setup_for_machine(&machine);
             setup.status = ShutdownSetupStatus::Unreachable;
             Ok(Json(setup))
@@ -452,6 +453,9 @@ async fn rotate_shutdown_key(
             "Failed to persist shutdown setup",
         ));
     }
+    state
+        .turn_off_limiter
+        .set_key(&mac, machines[index].shutdown_auth_key.clone());
     Ok(Json(setup))
 }
 
@@ -642,6 +646,28 @@ pub(crate) fn validate_machine_config(
     }
 }
 
+/// `validate_machine_config`, plus the checks that depend on the server configuration.
+fn validate_machine_for_server(
+    machine: &wakezilla_common::Machine,
+    machines: &[web::Machine],
+    replacing: Option<&str>,
+    config: &crate::config::Config,
+) -> Result<(), HashMap<String, Vec<String>>> {
+    validate_machine_config(machine, machines, replacing)?;
+    let reaches_local_client = |ip: std::net::Ipv4Addr| {
+        machine.port_forwards.iter().any(|service| {
+            forward::is_local_client(SocketAddr::new(ip.into(), service.target_port), config)
+        })
+    };
+    if machine.ip.parse().is_ok_and(reaches_local_client) {
+        return Err(HashMap::from([(
+            "port_forwards".into(),
+            vec![forward::LOCAL_CLIENT_TARGET.into()],
+        )]));
+    }
+    Ok(())
+}
+
 async fn add_machine_api(
     State(state): State<AppState>,
     JsonExtract(payload): JsonExtract<wakezilla_common::AddMachinePayload>,
@@ -692,7 +718,7 @@ async fn add_machine_api(
     }
 
     let mut machines = state.machines.write().await;
-    if let Err(errors) = validate_machine_config(&api_machine, &machines, None) {
+    if let Err(errors) = validate_machine_for_server(&api_machine, &machines, None, &state.config) {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "errors": errors })),
@@ -817,12 +843,14 @@ async fn update_machine_api(
                 .collect()
         }),
     };
-    validate_machine_config(&api_machine, &machines, Some(&mac)).map_err(|errors| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "errors": errors })),
-        )
-    })?;
+    validate_machine_for_server(&api_machine, &machines, Some(&mac), &state.config).map_err(
+        |errors| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "errors": errors })),
+            )
+        },
+    )?;
     let mut new_machine = match web::api_machine_to_internal(&api_machine) {
         Ok(machine) => machine,
         Err(err) => {
@@ -894,60 +922,80 @@ async fn delete_machine_api(
     )
 }
 
-async fn execute_remote_turn_off(state: &AppState, mac: &str) -> (axum::http::StatusCode, String) {
+async fn execute_remote_turn_off(
+    state: &AppState,
+    mac: &str,
+    force: bool,
+) -> Result<(StatusCode, String), RemoteTurnOffRefusal> {
     let machine = {
         let machines = state.machines.read().await;
         machines.iter().find(|m| m.mac == mac).cloned()
     };
+    let Some(machine) = machine else {
+        return Ok((StatusCode::NOT_FOUND, format!("Machine {} not found", mac)));
+    };
+    let Some(port) = machine.turn_off_port else {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            format!("No turn-off port configured for {}", mac),
+        ));
+    };
 
-    if let Some(machine) = machine {
-        if let Some(port) = machine.turn_off_port {
-            info!("Sending turn-off request to {}:{}", machine.ip, port);
-            match forward::turn_off_remote_machine(
-                &machine.ip.to_string(),
-                port,
-                machine.shutdown_auth_key.as_deref(),
-            )
-            .await
-            {
-                Ok(_) => {
-                    return (
-                        axum::http::StatusCode::OK,
-                        format!("Sent turn-off request to {}", mac),
-                    );
-                }
-                Err(e) => {
-                    return (
-                        axum::http::StatusCode::BAD_GATEWAY,
-                        format!("Failed to send turn-off request: {}", e),
-                    );
-                }
-            }
-        } else {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                format!("No turn-off port configured for {}", mac),
-            );
+    info!("Sending turn-off request to {}:{}", machine.ip, port);
+    let ip = machine.ip.to_string();
+    let ask =
+        |force| forward::request_turn_off(&ip, port, machine.shutdown_auth_key.as_deref(), force);
+    let outcome = match ask(force).await {
+        // The final wait delays only automatic shutdowns.
+        Ok(TurnOffOutcome::Refused(refusal)) if refusal.state == AwakeState::Grace => {
+            ask(true).await
         }
+        outcome => outcome,
+    };
+    match outcome {
+        Ok(TurnOffOutcome::Accepted) => {
+            state.turn_off_limiter.cancel_retries(mac);
+            Ok((StatusCode::OK, format!("Sent turn-off request to {}", mac)))
+        }
+        Ok(TurnOffOutcome::Refused(refusal)) => Err(RemoteTurnOffRefusal {
+            message: format!("{} is still working", machine.name),
+            state: refusal.state,
+            reasons: refusal.reasons,
+        }),
+        Err(e) => Ok((
+            StatusCode::BAD_GATEWAY,
+            format!("Failed to send turn-off request: {}", e),
+        )),
     }
+}
 
-    (
-        axum::http::StatusCode::NOT_FOUND,
-        format!("Machine {} not found", mac),
-    )
+/// An empty body asks for a normal shutdown.
+fn parse_remote_turn_off(headers: &HeaderMap, body: &[u8]) -> Option<RemoteTurnOff> {
+    if body.is_empty() {
+        return Some(RemoteTurnOff::default());
+    }
+    crate::keep_awake_proxy::is_json(headers)
+        .then(|| serde_json::from_slice(body).ok())
+        .flatten()
 }
 
 async fn api_turn_off_remote_machine(
     State(state): State<AppState>,
     Path(mac): Path<String>,
-) -> impl IntoResponse {
-    let (status, message) = execute_remote_turn_off(&state, &mac).await;
-    (
-        status,
-        Json(serde_json::json!({
-            "message": message,
-        })),
-    )
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    let (status, message) = match parse_remote_turn_off(&headers, &body) {
+        Some(request) => match execute_remote_turn_off(&state, &mac, request.force).await {
+            Ok(answer) => answer,
+            Err(refusal) => return (StatusCode::CONFLICT, Json(refusal)).into_response(),
+        },
+        None => (
+            StatusCode::BAD_REQUEST,
+            "Send a JSON body or no body".to_string(),
+        ),
+    };
+    (status, Json(serde_json::json!({ "message": message }))).into_response()
 }
 
 async fn execute_wake(state: &AppState, mac_input: &str) -> (axum::http::StatusCode, String) {
@@ -981,6 +1029,7 @@ async fn api_wake_machine(
     State(state): State<AppState>,
     Path(mac): Path<String>,
 ) -> impl IntoResponse {
+    state.turn_off_limiter.restart_chain(&mac);
     let (status, message) = execute_wake(&state, &mac).await;
     (
         status,
@@ -1030,6 +1079,16 @@ mod tests {
                 std::env::remove_var(self.key);
             }
         }
+    }
+
+    /// A client that cannot turn this computer off.
+    fn client_without_power(key: String) -> Router {
+        let dir = tempdir().unwrap();
+        crate::client_server::build_router_with(crate::client_server::ClientOptions {
+            shutdown_key: Some(key),
+            rules_path: dir.path().join("keep-awake.toml"),
+            power: Arc::new(|_| {}),
+        })
     }
 
     fn state_with_machines(machines: Vec<Machine>) -> AppState {
@@ -1182,7 +1241,9 @@ mod tests {
     #[tokio::test]
     async fn execute_remote_turn_off_handles_missing_machine() {
         let state = state_with_machines(vec![]);
-        let (status, message) = execute_remote_turn_off(&state, "AA:BB:CC:DD:EE:FF").await;
+        let (status, message) = execute_remote_turn_off(&state, "AA:BB:CC:DD:EE:FF", false)
+            .await
+            .unwrap();
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(message.contains("not found"));
     }
@@ -1192,7 +1253,9 @@ mod tests {
         let mut machine = sample_machine();
         machine.turn_off_port = None;
         let state = state_with_machines(vec![machine]);
-        let (status, message) = execute_remote_turn_off(&state, "AA:BB:CC:DD:EE:FF").await;
+        let (status, message) = execute_remote_turn_off(&state, "AA:BB:CC:DD:EE:FF", false)
+            .await
+            .unwrap();
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(message.contains("No turn-off port"));
     }
@@ -1200,10 +1263,13 @@ mod tests {
     #[tokio::test]
     async fn api_turn_off_remote_machine_returns_json_message() {
         let state = state_with_machines(vec![]);
-        let response =
-            api_turn_off_remote_machine(State(state), Path("AA:BB:CC:DD:EE:FF".to_string()))
-                .await
-                .into_response();
+        let response = api_turn_off_remote_machine(
+            State(state),
+            Path("AA:BB:CC:DD:EE:FF".to_string()),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body_bytes = to_bytes(response.into_body(), usize::MAX)
             .await
@@ -1309,12 +1375,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                crate::client_server::build_router(Some(key_for_server)),
-            )
-            .await
-            .unwrap();
+            axum::serve(listener, client_without_power(key_for_server))
+                .await
+                .unwrap();
         });
 
         let mut machine = sample_machine();
@@ -1396,12 +1459,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                crate::client_server::build_router(Some(key_for_server)),
-            )
-            .await
-            .unwrap();
+            axum::serve(listener, client_without_power(key_for_server))
+                .await
+                .unwrap();
         });
 
         let mut machine = sample_machine();
@@ -1482,7 +1542,9 @@ mod tests {
         machine.ip = addr.ip().to_string().parse().unwrap();
         let state = state_with_machines(vec![machine]);
 
-        let (status, message) = execute_remote_turn_off(&state, "AA:BB:CC:DD:EE:FF").await;
+        let (status, message) = execute_remote_turn_off(&state, "AA:BB:CC:DD:EE:FF", false)
+            .await
+            .unwrap();
 
         assert_eq!(status, StatusCode::OK);
         assert!(message.contains("Sent turn-off request"));

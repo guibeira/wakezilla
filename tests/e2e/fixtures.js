@@ -11,7 +11,7 @@ const test = base.extend({
     const output = testInfo.outputPath('app');
     fs.mkdirSync(output, { recursive: true });
     const log = fs.createWriteStream(path.join(output, 'fixture.log'));
-    const args = [path.join(__dirname, 'fixtures/server.py'), '--output', output];
+    const args = ['-B', path.join(__dirname, 'fixtures/server.py'), '--output', output];
     if (scenario !== 'services') args.push(`--${scenario}`);
     const server = spawn('python3', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     server.stderr.pipe(log);

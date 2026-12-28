@@ -1,3 +1,3 @@
 mod dashboard;
 
-pub use dashboard::HomePage;
+pub use dashboard::{HomePage, LocalPage};

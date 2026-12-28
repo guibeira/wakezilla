@@ -1,3 +1,5 @@
+use crate::local_client::{settings_url, LocalClient};
+use crate::tray::keep_awake;
 use crate::{config, service, update};
 use anyhow::{anyhow, Context, Result};
 #[cfg(target_os = "windows")]
@@ -20,6 +22,7 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
     Icon, TrayIcon, TrayIconBuilder,
 };
+use wakezilla_common::KeepAwakeView;
 #[cfg(target_os = "macos")]
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 use winit::{
@@ -43,6 +46,11 @@ const CLIENT_START_ID: &str = "client_start";
 const CLIENT_STOP_ID: &str = "client_stop";
 const CLIENT_RESTART_ID: &str = "client_restart";
 const CLIENT_LOGS_ID: &str = "client_logs";
+const KEEP_ON_1_ID: &str = "keep_on_1";
+const KEEP_ON_2_ID: &str = "keep_on_2";
+const KEEP_ON_4_ID: &str = "keep_on_4";
+const KEEP_ON_STOP_ID: &str = "keep_on_stop";
+const KEEP_AWAKE_SETTINGS_ID: &str = "keep_awake_settings";
 #[cfg(feature = "client-window")]
 const VIEW_CLIENT_ID: &str = "view_client";
 
@@ -51,6 +59,7 @@ enum UserEvent {
     Menu(String),
     Refresh,
     Status(ServiceStatuses),
+    KeepAwake(Option<Box<KeepAwakeView>>),
     Message(String),
 }
 
@@ -75,8 +84,16 @@ struct ModeMenu {
     logs: MenuItem,
 }
 
+struct KeepAwakeItems {
+    state: MenuItem,
+    keep_on: Submenu,
+    stop: MenuItem,
+    settings: MenuItem,
+}
+
 struct TrayMenu {
     message: MenuItem,
+    keep_awake: KeepAwakeItems,
     proxy: ModeMenu,
     client: ModeMenu,
 }
@@ -92,6 +109,7 @@ struct TrayApp {
     tray_icon: Option<TrayIcon>,
     startup_error: Option<String>,
     status_refresh_in_flight: bool,
+    keep_awake: Option<Box<KeepAwakeView>>,
 }
 
 struct TrayInstanceGuard {
@@ -359,6 +377,7 @@ pub fn run() -> Result<()> {
         tray_icon: None,
         startup_error: None,
         status_refresh_in_flight: false,
+        keep_awake: None,
     };
 
     event_loop
@@ -420,6 +439,10 @@ impl ApplicationHandler<UserEvent> for TrayApp {
             UserEvent::Menu(id) => self.handle_menu_event(event_loop, &id),
             UserEvent::Refresh => self.refresh_status(),
             UserEvent::Status(statuses) => self.apply_status(statuses),
+            UserEvent::KeepAwake(view) => {
+                self.keep_awake = view;
+                self.apply_keep_awake();
+            }
             UserEvent::Message(message) => self.set_message(message),
         }
     }
@@ -466,6 +489,11 @@ impl TrayApp {
             SETUP_ID => self.configure_startup(),
             CHECK_UPDATES_ID => self.check_for_updates(),
             QUIT_ID => event_loop.exit(),
+            KEEP_ON_1_ID => self.keep_on(1),
+            KEEP_ON_2_ID => self.keep_on(2),
+            KEEP_ON_4_ID => self.keep_on(4),
+            KEEP_ON_STOP_ID => self.stop_keep_on(),
+            KEEP_AWAKE_SETTINGS_ID => self.open_keep_awake_settings(),
             PROXY_START_ID => self.run_service_control(service::Mode::Proxy, ServiceControl::Start),
             PROXY_STOP_ID => self.run_service_control(service::Mode::Proxy, ServiceControl::Stop),
             PROXY_RESTART_ID => {
@@ -485,6 +513,57 @@ impl TrayApp {
             CLIENT_LOGS_ID => self.open_logs(service::Mode::Client),
             _ => {}
         }
+    }
+
+    fn keep_on(&mut self, hours: u64) {
+        self.change_keep_awake("Keep awake updated.", move |client| async move {
+            keep_awake::keep_on(&client, hours).await
+        });
+    }
+
+    fn stop_keep_on(&mut self) {
+        self.change_keep_awake("Keep on stopped.", |client| async move {
+            keep_awake::stop_keep_on(&client).await
+        });
+    }
+
+    fn change_keep_awake<F>(
+        &mut self,
+        done: &'static str,
+        action: impl FnOnce(LocalClient) -> F + Send + 'static,
+    ) where
+        F: std::future::Future<Output = Result<()>>,
+    {
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let message = match keep_awake::call(action) {
+                Ok(()) => done.to_string(),
+                Err(error) => format!("Keep awake failed: {error}"),
+            };
+            let _ = proxy.send_event(UserEvent::Message(message));
+            let _ = proxy.send_event(UserEvent::Refresh);
+        });
+    }
+
+    fn open_keep_awake_settings(&mut self) {
+        let url = settings_url(config::local_client_port());
+        match open::that(&url) {
+            Ok(()) => self.set_message(format!("Opened {url}")),
+            Err(error) => self.set_message(format!("Failed to open settings: {error}")),
+        }
+    }
+
+    fn apply_keep_awake(&self) {
+        let Some(menu) = &self.menu else {
+            return;
+        };
+        let shown = keep_awake::menu(self.keep_awake.as_deref());
+        let items = &menu.keep_awake;
+        // A single `&` marks a keyboard shortcut in menu text.
+        items.state.set_text(shown.state.replace('&', "&&"));
+        items.keep_on.set_enabled(shown.available);
+        items.stop.set_enabled(shown.can_stop);
+        items.settings.set_enabled(shown.available);
     }
 
     fn open_dashboard(&mut self) {
@@ -653,6 +732,8 @@ impl TrayApp {
                 client: query_mode_status(service::Mode::Client),
             };
             let _ = proxy.send_event(UserEvent::Status(statuses));
+            let view = keep_awake::call(|client| async move { client.view().await });
+            let _ = proxy.send_event(UserEvent::KeepAwake(view.ok().map(Box::new)));
         });
     }
 
@@ -683,6 +764,8 @@ impl TrayApp {
             update_mode_menu(service::Mode::Proxy, &menu.proxy, statuses.proxy);
             update_mode_menu(service::Mode::Client, &menu.client, statuses.client);
         }
+        // A rebuilt menu starts disabled.
+        self.apply_keep_awake();
     }
 
     fn set_message(&mut self, message: String) {
@@ -725,6 +808,9 @@ fn build_menu(show_client: bool, show_dashboard: bool) -> Result<(Menu, TrayMenu
     let separator3 = PredefinedMenuItem::separator();
     let separator4 = PredefinedMenuItem::separator();
 
+    let (keep_awake, keep_awake_separator) =
+        (build_keep_awake_items()?, PredefinedMenuItem::separator());
+
     let root = Menu::new();
     root.append_items(&[&message, &separator1])?;
     #[cfg(feature = "client-window")]
@@ -742,6 +828,12 @@ fn build_menu(show_client: bool, show_dashboard: bool) -> Result<(Menu, TrayMenu
         root.append_items(&[&open_dashboard, &copy_dashboard_url])?;
     }
     root.append(&separator2)?;
+    root.append_items(&[
+        &keep_awake.state,
+        &keep_awake.keep_on,
+        &keep_awake.settings,
+        &keep_awake_separator,
+    ])?;
     if show_dashboard {
         root.append(&proxy_submenu)?;
     }
@@ -759,10 +851,44 @@ fn build_menu(show_client: bool, show_dashboard: bool) -> Result<(Menu, TrayMenu
         root,
         TrayMenu {
             message,
+            keep_awake,
             proxy,
             client,
         },
     ))
+}
+
+fn build_keep_awake_items() -> Result<KeepAwakeItems> {
+    let shown = keep_awake::menu(None);
+    let state = MenuItem::with_id("keep_awake_state", shown.state, false, None);
+    let hour = MenuItem::with_id(KEEP_ON_1_ID, "1 hour", true, None);
+    let two_hours = MenuItem::with_id(KEEP_ON_2_ID, "2 hours", true, None);
+    let four_hours = MenuItem::with_id(KEEP_ON_4_ID, "4 hours", true, None);
+    let stop = MenuItem::with_id(KEEP_ON_STOP_ID, "Stop", false, None);
+    let keep_on = Submenu::with_items(
+        "Keep on for",
+        false,
+        &[
+            &hour,
+            &two_hours,
+            &four_hours,
+            &PredefinedMenuItem::separator(),
+            &stop,
+        ],
+    )
+    .context("failed to build the keep-awake menu")?;
+    let settings = MenuItem::with_id(
+        KEEP_AWAKE_SETTINGS_ID,
+        "Keep awake settings...",
+        false,
+        None,
+    );
+    Ok(KeepAwakeItems {
+        state,
+        keep_on,
+        stop,
+        settings,
+    })
 }
 
 fn build_mode_submenu(mode: service::Mode) -> Result<(Submenu, ModeMenu)> {

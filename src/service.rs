@@ -2511,6 +2511,7 @@ fn run_windows_service_inner() -> Result<()> {
                 crate::client_server::start_with_shutdown(
                     config.server.client_port,
                     config.security.client_shutdown_key.clone(),
+                    config.storage.keep_awake_path(),
                     shutdown,
                 )
                 .await

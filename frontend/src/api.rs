@@ -4,6 +4,10 @@ use crate::models::{
 use gloo_net::http::{Request, Response};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use wakezilla_common::{
+    KeepAwakeError, KeepAwakeView, NewHold, RemoteTurnOff, RemoteTurnOffRefusal, RunningProgram,
+    UpdateKeepAwake,
+};
 
 const API_BASE: &str = "/api";
 
@@ -310,8 +314,116 @@ async fn machine_action(mac: &str, action: &str) -> Result<String, String> {
         .to_owned())
 }
 
-pub async fn turn_off_machine(mac: &str) -> Result<String, String> {
-    machine_action(mac, "/remote-turn-off").await
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnOffError {
+    /// The machine is working. Only a forced request turns it off.
+    Busy(RemoteTurnOffRefusal),
+    Failed(String),
+}
+
+fn turn_off_error(status: u16, body: Value) -> TurnOffError {
+    let message = response_error(status, &body);
+    match serde_json::from_value(body) {
+        Ok(refusal) if status == 409 => TurnOffError::Busy(refusal),
+        _ => TurnOffError::Failed(message),
+    }
+}
+
+pub async fn turn_off_machine(mac: &str, force: bool) -> Result<(), TurnOffError> {
+    let failed = |error: gloo_net::Error| TurnOffError::Failed(error.to_string());
+    let request = Request::post(&machine_url(mac, "/remote-turn-off"));
+    let request = if force {
+        request.json(&RemoteTurnOff { force })
+    } else {
+        request.build()
+    };
+    let response = request.map_err(failed)?.send().await.map_err(failed)?;
+    if response.ok() {
+        return Ok(());
+    }
+    let body = response.json().await.unwrap_or(Value::Null);
+    Err(turn_off_error(response.status(), body))
+}
+
+/// Where the keep-awake routes are. It changes only the URLs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeepAwakeSource {
+    /// A machine of the dashboard, through the proxy.
+    Proxy { mac: String },
+    /// The client that serves this page.
+    Local,
+}
+
+impl KeepAwakeSource {
+    fn url(&self, path: &str) -> String {
+        match self {
+            Self::Proxy { mac } => machine_url(mac, path),
+            Self::Local => path.to_owned(),
+        }
+    }
+}
+
+fn keep_awake_error(status: u16, body: &Value) -> KeepAwakeError {
+    KeepAwakeError {
+        message: response_error(status, body),
+        code: body
+            .get("code")
+            .and_then(|code| serde_json::from_value(code.clone()).ok()),
+    }
+}
+
+/// `allowed` is an error status that the caller accepts as an answer.
+async fn send_keep_awake(
+    request: Result<Request, gloo_net::Error>,
+    allowed: Option<u16>,
+) -> Result<Response, KeepAwakeError> {
+    let failed = |_| KeepAwakeError {
+        message: "Wakezilla did not answer. Check that it is running.".into(),
+        code: None,
+    };
+    let response = request.map_err(failed)?.send().await.map_err(failed)?;
+    if response.ok() || allowed == Some(response.status()) {
+        return Ok(response);
+    }
+    let body = response.json().await.unwrap_or(Value::Null);
+    Err(keep_awake_error(response.status(), &body))
+}
+
+async fn fetch_keep_awake<T: DeserializeOwned>(
+    request: Result<Request, gloo_net::Error>,
+) -> Result<T, KeepAwakeError> {
+    let response = send_keep_awake(request, None).await?;
+    response.json().await.map_err(|_| KeepAwakeError {
+        message: "The server returned unexpected data.".into(),
+        code: None,
+    })
+}
+
+pub async fn get_keep_awake(source: &KeepAwakeSource) -> Result<KeepAwakeView, KeepAwakeError> {
+    fetch_keep_awake(Request::get(&source.url("/keep-awake")).build()).await
+}
+
+pub async fn save_keep_awake(
+    source: &KeepAwakeSource,
+    update: &UpdateKeepAwake,
+) -> Result<KeepAwakeView, KeepAwakeError> {
+    fetch_keep_awake(Request::put(&source.url("/keep-awake")).json(update)).await
+}
+
+pub async fn get_programs(source: &KeepAwakeSource) -> Result<Vec<RunningProgram>, KeepAwakeError> {
+    fetch_keep_awake(Request::get(&source.url("/processes")).build()).await
+}
+
+pub async fn create_hold(source: &KeepAwakeSource, hold: &NewHold) -> Result<(), KeepAwakeError> {
+    send_keep_awake(Request::post(&source.url("/holds")).json(hold), None)
+        .await
+        .map(|_| ())
+}
+
+pub async fn release_hold(source: &KeepAwakeSource, id: u64) -> Result<(), KeepAwakeError> {
+    // 404: the hold already ended.
+    let request = Request::delete(&source.url(&format!("/holds/{id}"))).build();
+    send_keep_awake(request, Some(404)).await.map(|_| ())
 }
 pub async fn wake_machine(mac: &str) -> Result<String, String> {
     machine_action(mac, "/wake").await
@@ -363,6 +475,35 @@ mod tests {
             machine_url("AA:BB/CC", "/wake"),
             "/api/machines/AA%3ABB%2FCC/wake"
         );
+    }
+    #[test]
+    fn the_keep_awake_source_changes_only_the_url() {
+        let proxy = KeepAwakeSource::Proxy {
+            mac: "AA:BB".into(),
+        };
+        assert_eq!(proxy.url("/holds/3"), "/api/machines/AA%3ABB/holds/3");
+        assert_eq!(KeepAwakeSource::Local.url("/holds/3"), "/holds/3");
+    }
+    #[test]
+    fn only_a_busy_answer_can_be_forced() {
+        let busy = serde_json::json!({"message":"Busy","state":"busy","reasons":["process a"]});
+        assert!(matches!(
+            turn_off_error(409, busy.clone()),
+            TurnOffError::Busy(refusal) if refusal.reasons == ["process a"]
+        ));
+        assert_eq!(
+            turn_off_error(502, busy),
+            TurnOffError::Failed("Busy".into())
+        );
+        assert!(matches!(
+            turn_off_error(409, Value::Null),
+            TurnOffError::Failed(_)
+        ));
+    }
+    #[test]
+    fn an_unknown_error_code_keeps_the_message() {
+        let error = keep_awake_error(409, &serde_json::json!({"message":"No","code":"new_code"}));
+        assert_eq!((error.message.as_str(), error.code), ("No", None));
     }
     #[test]
     fn offline_json_is_not_confused_with_http_success() {

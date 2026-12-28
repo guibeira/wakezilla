@@ -10,29 +10,13 @@ use tracing::{error, info, instrument};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::{format::Writer, time::FormatTime};
 
-mod access_log;
-mod api_models;
 mod cli;
-mod client_server;
-mod config;
-mod dashboard_api;
-mod forward;
-mod proxy_server;
-mod scanner;
-use wakezilla::service;
-mod service_discovery;
-mod setup;
-mod shutdown_auth;
-use wakezilla::system;
-#[cfg(test)]
-mod test_support;
-use wakezilla::tray;
 mod tui;
-mod update;
-mod web;
-mod wol;
 
-pub use api_models::*;
+use wakezilla::{
+    access_log, client_server, config, hold, proxy_server, service, setup, tray, update, wol,
+};
+
 use cli::{handle_send_command, should_check_for_updates, Cli, Commands};
 
 #[tokio::main]
@@ -58,6 +42,7 @@ async fn main() -> Result<()> {
         Commands::Tray(_) => {
             tray::run()?;
         }
+        Commands::Hold(args) => std::process::exit(hold::run(args).await?),
         Commands::Send(args) => {
             let config = config::Config::load();
             log_config(&config);
@@ -84,6 +69,7 @@ async fn main() -> Result<()> {
             if let Err(e) = client_server::start(
                 config.server.client_port,
                 config.security.client_shutdown_key.clone(),
+                config.storage.keep_awake_path(),
             )
             .await
             {

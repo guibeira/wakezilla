@@ -1,6 +1,10 @@
-use super::state::{DashboardState, MachineStatus};
+use super::{
+    browser,
+    state::{DashboardState, MachineStatus},
+};
 use crate::models::MachineType;
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 
 pub const MACHINE_TYPES: [(MachineType, &str, &str); 6] = [
     (MachineType::Server, "server", "Server"),
@@ -140,6 +144,16 @@ pub fn ModalHeader(
     eyebrow: &'static str,
     state: DashboardState,
 ) -> impl IntoView {
+    let on_close = Callback::new(move |()| state.dialog.set(None));
+    view! { <DialogHeader title subtitle=subtitle eyebrow on_close /> }
+}
+#[component]
+pub fn DialogHeader(
+    title: Signal<String>,
+    #[prop(into)] subtitle: Signal<String>,
+    eyebrow: &'static str,
+    on_close: Callback<()>,
+) -> impl IntoView {
     view! {
         <div class="modal-header">
             <div>
@@ -153,11 +167,154 @@ pub fn ModalHeader(
                 type="button"
                 class="icon-button"
                 aria-label="Close window"
-                on:click=move |_| state.dialog.set(None)
+                on:click=move |_| on_close.run(())
             >
                 <Icon name="close" />
             </button>
         </div>
+    }
+}
+/// A modal window. The element with the id `modal-title` names it.
+#[component]
+pub fn Modal(
+    #[prop(into)] open: Signal<bool>,
+    #[prop(into)] view: Signal<&'static str>,
+    on_close: Callback<()>,
+    children: ChildrenFn,
+) -> impl IntoView {
+    let dialog = NodeRef::<leptos::html::Dialog>::new();
+    let pressed_outside = StoredValue::new(false);
+    // The target is the window itself only outside its content.
+    let is_outside = |event: &web_sys::MouseEvent| {
+        event
+            .target()
+            .is_some_and(|target| target.has_type::<web_sys::HtmlDialogElement>())
+    };
+    Effect::new(move |_| {
+        let open = open.get();
+        if let Some(element) = dialog.get() {
+            if open && !element.open() {
+                let _ = element.show_modal();
+                browser::focus_dialog();
+            } else if !open && element.open() {
+                element.close();
+            }
+        }
+    });
+    view! {
+        <dialog
+            node_ref=dialog
+            aria-labelledby="modal-title"
+            data-view=view
+            on:cancel=move |e: web_sys::Event| {
+                e.prevent_default();
+                on_close.run(());
+            }
+            // This event comes late. The user can open the window again before it.
+            on:close=move |_| {
+                if dialog.get_untracked().is_some_and(|dialog| !dialog.open()) {
+                    on_close.run(());
+                }
+            }
+            on:mousedown=move |event| pressed_outside.set_value(is_outside(&event))
+            // A text selection that ends outside also makes a click there.
+            on:click=move |event| {
+                if pressed_outside.get_value() && is_outside(&event) {
+                    on_close.run(());
+                }
+            }
+        >
+            <Show when=move || open.get()>
+                <div id="modal-content">{children()}</div>
+            </Show>
+        </dialog>
+    }
+}
+/// Closes a `Menu` and gives the focus back to its button.
+pub fn dismiss_menu(menu: NodeRef<leptos::html::Details>) {
+    let Some(element) = menu.get_untracked() else {
+        return;
+    };
+    let _ = element.remove_attribute("open");
+    if let Ok(Some(summary)) = element.query_selector("summary")
+        && let Ok(summary) = summary.dyn_into::<web_sys::HtmlElement>()
+    {
+        let _ = summary.focus();
+    }
+}
+/// A `<details>` that closes on Escape, on a click outside and when the focus leaves.
+#[component]
+pub fn Menu(
+    class: &'static str,
+    menu: NodeRef<leptos::html::Details>,
+    children: Children,
+) -> impl IntoView {
+    let close_unless_inside = move |target: Option<web_sys::EventTarget>| {
+        if let Some(element) = menu.get_untracked()
+            && let Some(target) = target.and_then(|target| target.dyn_into::<web_sys::Node>().ok())
+            && !element.contains(Some(&target))
+        {
+            let _ = element.remove_attribute("open");
+        }
+    };
+    let outside =
+        leptos::leptos_dom::helpers::window_event_listener(leptos::ev::click, move |event| {
+            close_unless_inside(event.target());
+        });
+    on_cleanup(move || outside.remove());
+    view! {
+        <details
+            class=class
+            node_ref=menu
+            on:keydown=move |event: web_sys::KeyboardEvent| {
+                if event.key() == "Escape"
+                    && menu.get_untracked().is_some_and(|e| e.has_attribute("open"))
+                {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    dismiss_menu(menu);
+                }
+            }
+            on:focusout=move |event: web_sys::FocusEvent| {
+                close_unless_inside(event.related_target());
+            }
+        >
+            {children()}
+        </details>
+    }
+}
+/// The brand, the page's own buttons and the theme switch.
+#[component]
+pub fn Topbar(
+    /// Where the brand goes. The machine's own page has no dashboard.
+    #[prop(default = "/")]
+    home: &'static str,
+    #[prop(optional)] children: Option<Children>,
+) -> impl IntoView {
+    let light = RwSignal::new(browser::initial_theme());
+    view! {
+        <header class="topbar">
+            <a class="brand" href=home aria-label="Wakezilla home">
+                <img src="/images/wakezilla.png" alt="" width="47" height="40" />
+                <span>"wakezilla"<span class="brand-period">"."</span></span>
+            </a>
+            <div class="topbar-actions">
+                {children.map(|children| children())}
+                <button
+                    class="icon-button"
+                    id="theme-toggle"
+                    aria-label="Light theme"
+                    aria-pressed=move || light.get().to_string()
+                    title=move || if light.get() { "Use dark theme" } else { "Use light theme" }
+                    on:click=move |_| {
+                        light.update(|v| *v = !*v);
+                        browser::apply_theme(light.get_untracked());
+                    }
+                >
+                    {move || view! { <Icon name=if light.get() { "moon" } else { "sun" } /> }}
+                </button>
+            </div>
+        </header>
     }
 }
 #[component]

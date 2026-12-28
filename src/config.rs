@@ -167,6 +167,21 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
+/// Port of the client service on this machine. Any local user can call this: the
+/// published details are readable when `config.toml` is not.
+pub fn local_client_port() -> u16 {
+    std::fs::read(data_path(CLIENT_DETAILS_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ClientDetails>(&bytes).ok())
+        .map(|details| details.port)
+        .unwrap_or_else(|| {
+            Config::load_from(&config_path())
+                .unwrap_or_default()
+                .server
+                .client_port
+        })
+}
+
 /// Settings the desktop session can display while the service configuration is private.
 #[derive(Serialize, Deserialize)]
 pub struct ClientDetails {
@@ -515,6 +530,18 @@ pub struct StorageConfig {
     /// Maximum access-history records kept per service (default: 2000)
     #[serde(default = "default_max_access_records")]
     pub max_access_records: usize,
+
+    /// Path to the keep-awake rules. Default: `keep-awake.toml` next to the system config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_awake_path: Option<PathBuf>,
+}
+
+impl StorageConfig {
+    pub fn keep_awake_path(&self) -> PathBuf {
+        self.keep_awake_path
+            .clone()
+            .unwrap_or_else(|| config_dir().join("keep-awake.toml"))
+    }
 }
 
 impl Default for StorageConfig {
@@ -523,6 +550,7 @@ impl Default for StorageConfig {
             machines_db_path: default_machines_db_path(),
             access_history_path: default_access_history_path(),
             max_access_records: default_max_access_records(),
+            keep_awake_path: None,
         }
     }
 }

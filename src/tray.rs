@@ -13,6 +13,275 @@ pub use desktop::run;
 #[cfg(feature = "client-window")]
 pub use desktop::{control_client, ServiceControl};
 
+/// Keep-awake state and actions for the tray and the client window.
+#[cfg(any(test, feature = "desktop-tray"))]
+pub mod keep_awake {
+    use crate::config;
+    use crate::local_client::{LocalClient, NotFound};
+    use anyhow::Result;
+    use wakezilla_common::{AwakeState, HoldSource, KeepAwakeView, NewHold};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct KeepAwakeMenu {
+        pub state: String,
+        /// The client service answers: "Keep on for" and the settings page work.
+        pub available: bool,
+        pub can_stop: bool,
+    }
+
+    pub fn menu(view: Option<&KeepAwakeView>) -> KeepAwakeMenu {
+        let Some(view) = view else {
+            return KeepAwakeMenu {
+                state: "Keep awake: not available".into(),
+                available: false,
+                can_stop: false,
+            };
+        };
+        let state = match view.state {
+            AwakeState::Idle => "Nothing keeps this PC on".into(),
+            AwakeState::Grace => match view.grace_remaining_secs {
+                Some(secs) => format!("Work ended, on for {} more min", secs.div_ceil(60)),
+                None => "Work ended, still on".into(),
+            },
+            AwakeState::Busy => busy_text(view),
+        };
+        KeepAwakeMenu {
+            state,
+            available: true,
+            can_stop: view.holds.iter().any(|h| h.source == HoldSource::KeepOn),
+        }
+    }
+
+    fn busy_text(view: &KeepAwakeView) -> String {
+        let rules = view.rules.process.iter().zip(&view.rule_status);
+        let locks = view
+            .rules
+            .respect_system_locks
+            .then_some(&view.system_locks);
+        let mut names: Vec<&str> = rules
+            .filter(|(_, status)| status.active)
+            .map(|(rule, _)| rule.name.as_str())
+            .chain(view.holds.iter().map(|hold| hold.reason.as_str()))
+            .chain(locks.into_iter().flatten().map(String::as_str))
+            .collect();
+        if names.is_empty() {
+            names = view.reasons.iter().map(String::as_str).collect();
+        }
+        let Some((first, rest)) = names.split_first() else {
+            return "Awake".into();
+        };
+        // A menu line grows with its text, and a reason can be long.
+        let mut first: String = first.chars().filter(|c| !c.is_control()).collect();
+        if let Some((end, _)) = first.char_indices().nth(40) {
+            first.truncate(end);
+            first.push('…');
+        }
+        match rest.len() {
+            0 => format!("Awake: {first}"),
+            more => format!("Awake: {first} and {more} more"),
+        }
+    }
+
+    /// Runs one call to the client service. It blocks, so never use it on a UI thread.
+    pub fn call<T, F>(action: impl FnOnce(LocalClient) -> F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(action(LocalClient::new(config::local_client_port())))
+    }
+
+    pub async fn keep_on(client: &LocalClient, hours: u64) -> Result<()> {
+        client
+            .hold(&NewHold {
+                reason: format!("Keep on for {hours} h"),
+                source: HoldSource::KeepOn,
+                ttl_secs: Some(hours * 3600),
+                ..Default::default()
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Ends the "Keep on for" holds only, never a `wakezilla hold`.
+    pub async fn stop_keep_on(client: &LocalClient) -> Result<()> {
+        let holds = client.view().await?.holds;
+        let mut failure = Ok(());
+        for hold in holds.iter().filter(|h| h.source == HoldSource::KeepOn) {
+            match client.release(hold.id).await {
+                // It ended or was removed after the list was read.
+                Err(error) if !error.is::<NotFound>() => failure = failure.and(Err(error)),
+                _ => {}
+            }
+        }
+        failure
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{keep_on, menu, stop_keep_on, KeepAwakeMenu};
+        use crate::local_client::{fake, LocalClient};
+        use axum::http::StatusCode;
+        use wakezilla_common::{
+            AwakeState, Hold, HoldSource, KeepAwakeRules, KeepAwakeView, ProcessRule, RuleStatus,
+        };
+
+        fn hold(id: u64, source: HoldSource, reason: &str) -> Hold {
+            Hold {
+                id,
+                reason: reason.into(),
+                source,
+                pid: None,
+                remaining_secs: Some(60),
+            }
+        }
+
+        fn busy() -> KeepAwakeView {
+            let rule = |name: &str| ProcessRule {
+                name: name.into(),
+                ..Default::default()
+            };
+            let status = |active| RuleStatus {
+                running: true,
+                active,
+                io_kbps: None,
+            };
+            KeepAwakeView {
+                state: AwakeState::Busy,
+                rules: KeepAwakeRules {
+                    process: vec![rule("idle-one"), rule("qbittorrent")],
+                    ..Default::default()
+                },
+                rule_status: vec![status(false), status(true)],
+                holds: vec![hold(1, HoldSource::Cli, "rsync")],
+                system_locks: vec!["GNOME: copying files".into()],
+                reasons: vec!["process qbittorrent I/O 504 KB/s".into()],
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn everything_is_disabled_while_the_service_does_not_answer() {
+            assert_eq!(
+                menu(None),
+                KeepAwakeMenu {
+                    state: "Keep awake: not available".into(),
+                    available: false,
+                    can_stop: false,
+                }
+            );
+        }
+
+        #[test]
+        fn names_what_keeps_the_machine_on() {
+            let shown = menu(Some(&busy()));
+            assert_eq!(shown.state, "Awake: qbittorrent and 2 more");
+            assert!(shown.available);
+            assert!(!shown.can_stop, "a `wakezilla hold` cannot be stopped");
+
+            let mut view = busy();
+            view.holds.push(hold(2, HoldSource::KeepOn, "Keep on"));
+            assert!(menu(Some(&view)).can_stop);
+
+            view.rules.respect_system_locks = false;
+            view.rule_status.clear();
+            view.holds.truncate(1);
+            assert_eq!(menu(Some(&view)).state, "Awake: rsync");
+        }
+
+        #[test]
+        fn states_without_names_still_say_something() {
+            let view = |state, grace_remaining_secs, reasons: &[&str]| KeepAwakeView {
+                state,
+                grace_remaining_secs,
+                reasons: reasons.iter().map(|reason| reason.to_string()).collect(),
+                ..Default::default()
+            };
+            let text = |view| menu(Some(&view)).state;
+
+            assert_eq!(
+                text(view(AwakeState::Idle, None, &[])),
+                "Nothing keeps this PC on"
+            );
+            assert_eq!(
+                text(view(AwakeState::Grace, Some(181), &[])),
+                "Work ended, on for 4 more min"
+            );
+            assert_eq!(
+                text(view(
+                    AwakeState::Busy,
+                    None,
+                    &["keep-awake.toml has an error"]
+                )),
+                "Awake: keep-awake.toml has an error"
+            );
+            assert_eq!(text(view(AwakeState::Busy, None, &[])), "Awake");
+            let long = "x".repeat(200);
+            let shown = text(view(AwakeState::Busy, None, &[&long]));
+            assert!(shown.chars().count() < 60, "{shown}");
+        }
+
+        #[tokio::test]
+        async fn keep_on_adds_a_timed_hold() {
+            let fake = fake::Fake::default();
+            let client = LocalClient::new(fake::start(fake.clone()).await);
+
+            keep_on(&client, 2).await.unwrap();
+
+            let added = fake.added.lock().unwrap();
+            assert_eq!(added[0].source, HoldSource::KeepOn);
+            assert_eq!((added[0].ttl_secs, added[0].pid), (Some(7200), None));
+        }
+
+        #[tokio::test]
+        async fn stop_tries_every_hold_and_accepts_those_already_gone() {
+            let fake = fake::Fake::default();
+            fake.holds
+                .lock()
+                .unwrap()
+                .extend([1, 2, 3].map(|id| hold(id, HoldSource::KeepOn, "Keep on")));
+            let client = LocalClient::new(fake::start(fake.clone()).await);
+            let left = || -> Vec<u64> { fake.holds.lock().unwrap().iter().map(|h| h.id).collect() };
+
+            fake.refused
+                .lock()
+                .unwrap()
+                .insert(1, StatusCode::NOT_FOUND);
+            stop_keep_on(&client).await.unwrap();
+            assert_eq!(left(), [1]);
+
+            fake.holds
+                .lock()
+                .unwrap()
+                .push(hold(4, HoldSource::KeepOn, "Keep on"));
+            fake.refused
+                .lock()
+                .unwrap()
+                .insert(1, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(stop_keep_on(&client).await.is_err());
+            assert_eq!(left(), [1]);
+        }
+
+        #[tokio::test]
+        async fn stop_ends_only_keep_on_holds() {
+            let fake = fake::Fake::default();
+            fake.holds.lock().unwrap().extend([
+                hold(1, HoldSource::KeepOn, "Keep on"),
+                hold(2, HoldSource::Cli, "rsync"),
+                hold(3, HoldSource::KeepOn, "Keep on"),
+            ]);
+            let client = LocalClient::new(fake::start(fake.clone()).await);
+
+            stop_keep_on(&client).await.unwrap();
+
+            let left: Vec<u64> = fake.holds.lock().unwrap().iter().map(|h| h.id).collect();
+            assert_eq!(left, [2]);
+        }
+    }
+}
+
 #[cfg(feature = "client-window")]
 pub enum ClientSettings {
     Current(crate::config::ClientDetails),
